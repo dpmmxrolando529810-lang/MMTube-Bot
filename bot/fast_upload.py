@@ -1,0 +1,256 @@
+"""High-speed Telegram uploader — MTProto parallel upload up to 2 GB via Telethon + cryptg.
+
+Falls back to standard Telegram Bot API HTTP upload for files <= 48 MB when
+TELEGRAM_API_ID / TELEGRAM_API_HASH are not configured.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import os
+import subprocess
+from pathlib import Path
+
+import requests
+
+logger = logging.getLogger("mmtube.upload")
+
+MAX_MTPROTO_BYTES = 2000 * 1024 * 1024  # 2 GB
+MAX_BOT_API_BYTES = 48 * 1024 * 1024    # 48 MB safe cloud cap
+
+
+def probe_video_meta(path: Path) -> tuple[int, int, int]:
+    """Return (duration_sec, width, height) using ffprobe."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height:format=duration",
+                "-of", "json",
+                str(path),
+            ],
+            text=True,
+            timeout=30,
+        )
+        data = json.loads(out)
+        streams = data.get("streams") or [{}]
+        fmt = data.get("format") or {}
+        width = int(streams[0].get("width") or 0)
+        height = int(streams[0].get("height") or 0)
+        duration = int(float(fmt.get("duration") or 0))
+        return duration, width, height
+    except Exception:  # noqa: BLE001
+        return 0, 0, 0
+
+
+def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
+    """Extract a fast JPEG thumbnail (max 320px wide) for Telegram video preview."""
+    thumb = video_path.with_suffix(".thumb.jpg")
+    seek = min(5, max(1, duration // 4)) if duration > 2 else 0
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-ss", str(seek),
+                "-i", str(video_path),
+                "-vframes", "1",
+                "-vf", "scale=320:-2",
+                "-q:v", "4",
+                str(thumb),
+            ],
+            capture_output=True,
+            timeout=25,
+            check=True,
+        )
+        if thumb.is_file() and thumb.stat().st_size > 0:
+            return thumb
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+async def _parallel_upload_file(client, path: Path, workers: int = 6):
+    """Upload a file to Telegram MTProto using parallel connections for max speed."""
+    from telethon import helpers
+    from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+    from telethon.tl.types import InputFile, InputFileBig
+
+    file_size = path.stat().st_size
+    file_id = helpers.generate_random_long()
+    is_big = file_size > 10 * 1024 * 1024
+    part_size = 512 * 1024  # 512 KB max MTProto chunk size
+    total_parts = math.ceil(file_size / part_size)
+
+    if total_parts <= 8:
+        return await client.upload_file(str(path), part_size_kb=512)
+
+    worker_count = min(workers, total_parts)
+    senders = []
+    dc_id = client.session.dc_id
+    for _ in range(worker_count):
+        sender = await client._borrow_exported_sender(dc_id)
+        senders.append(sender)
+
+    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=worker_count * 2)
+    md5_hash = hashlib.md5() if not is_big else None
+
+    async def reader():
+        with path.open("rb") as f:
+            for part_idx in range(total_parts):
+                chunk = f.read(part_size)
+                if md5_hash is not None:
+                    md5_hash.update(chunk)
+                await queue.put((part_idx, chunk))
+        for _ in range(worker_count):
+            await queue.put(None)
+
+    async def uploader(sender):
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                break
+            part_idx, chunk = item
+            try:
+                if is_big:
+                    req = SaveBigFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=total_parts,
+                        bytes=chunk,
+                    )
+                else:
+                    req = SaveFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        bytes=chunk,
+                    )
+                for attempt in range(4):
+                    try:
+                        await sender.send(req)
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        await asyncio.sleep(1.5 * (attempt + 1))
+            finally:
+                queue.task_done()
+
+    try:
+        tasks = [asyncio.create_task(reader())] + [
+            asyncio.create_task(uploader(s)) for s in senders
+        ]
+        await asyncio.gather(*tasks)
+    finally:
+        for sender in senders:
+            try:
+                await client._return_exported_sender(sender)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if is_big:
+        return InputFileBig(id=file_id, parts=total_parts, name=path.name)
+    return InputFile(
+        id=file_id,
+        parts=total_parts,
+        name=path.name,
+        md5_checksum=md5_hash.hexdigest() if md5_hash else "",
+    )
+
+
+async def upload_via_mtproto(
+    bot_token: str,
+    api_id: int,
+    api_hash: str,
+    chat_id: int,
+    path: Path,
+    mode: str,
+    title: str,
+    uploader: str,
+    duration: int,
+    caption: str,
+) -> None:
+    """Upload up to 2 GB via Telethon MTProto with parallel connections + cryptg."""
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+
+    workers = max(2, min(8, int(os.environ.get("UPLOAD_WORKERS", "6") or 6)))
+    client = TelegramClient(MemorySession(), api_id, api_hash)
+    await client.start(bot_token=bot_token)
+    thumb: Path | None = None
+    try:
+        uploaded = await _parallel_upload_file(client, path, workers=workers)
+        if mode == "audio":
+            attrs = [
+                DocumentAttributeAudio(
+                    duration=max(0, duration),
+                    title=title[:60],
+                    performer=uploader[:60] or None,
+                )
+            ]
+            await client.send_file(
+                chat_id,
+                file=uploaded,
+                caption=caption,
+                attributes=attrs,
+                force_document=False,
+            )
+        else:
+            dur, w, h = probe_video_meta(path)
+            final_dur = dur or duration
+            thumb = extract_thumbnail(path, final_dur)
+            attrs = [
+                DocumentAttributeVideo(
+                    duration=max(0, final_dur),
+                    w=w or 1920,
+                    h=h or 1080,
+                    supports_streaming=True,
+                )
+            ]
+            await client.send_file(
+                chat_id,
+                file=uploaded,
+                caption=caption,
+                attributes=attrs,
+                thumb=str(thumb) if thumb else None,
+                supports_streaming=True,
+                force_document=False,
+            )
+    finally:
+        if thumb:
+            thumb.unlink(missing_ok=True)
+        await client.disconnect()
+
+
+def upload_via_bot_api(
+    bot_token: str,
+    chat_id: int,
+    path: Path,
+    mode: str,
+    title: str,
+    uploader: str,
+    caption: str,
+) -> None:
+    """Fallback standard Bot API upload for files <= 48 MB when API_ID/HASH not set."""
+    endpoint = "sendAudio" if mode == "audio" else "sendVideo"
+    field = "audio" if mode == "audio" else "video"
+    url = f"https://api.telegram.org/bot{bot_token}/{endpoint}"
+    data: dict[str, str] = {"chat_id": str(chat_id), "caption": caption}
+    if mode == "audio":
+        data["title"] = title[:60]
+        if uploader:
+            data["performer"] = uploader[:60]
+    else:
+        data["supports_streaming"] = "true"
+    with path.open("rb") as fh:
+        resp = requests.post(url, data=data, files={field: (path.name, fh)}, timeout=600)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram API error: {payload}")
