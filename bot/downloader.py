@@ -18,6 +18,8 @@ logger = logging.getLogger("mmtube.downloader")
 
 YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
 YT_PROXY = os.environ.get("MMTube_YT_PROXY", "").strip()
+TT_PROXY = os.environ.get("MMTube_TT_PROXY", "").strip()
+FB_PROXY = os.environ.get("MMTube_FB_PROXY", "").strip()
 NO_WATERMARK = os.environ.get("MMTube_NO_WATERMARK", "1") != "0"
 WATERMARK_POLICY = os.environ.get("MMTube_WATERMARK_POLICY", "strict").lower()
 TIKTOK_PROFILE = int(os.environ.get("MMTube_TIKTOK_PROFILE", "0") or 0)
@@ -99,9 +101,11 @@ def prepare_cookies_file() -> str | None:
 
 
 def _proxy_options(url: str) -> list[str]:
-    if YT_PROXY and detect_platform(url) == "YOUTUBE":
-        return ["--proxy", YT_PROXY]
-    return []
+    """Feature #82: Per-platform proxy switcher (YT / TikTok / Facebook)."""
+    plat = detect_platform(url)
+    proxy_map = {"YOUTUBE": YT_PROXY, "TIKTOK": TT_PROXY, "FACEBOOK": FB_PROXY}
+    px = proxy_map.get(plat or "", "")
+    return ["--proxy", px] if px else []
 
 
 def _cookie_options(cookies_path: str | None) -> list[str]:
