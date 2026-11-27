@@ -1,4 +1,4 @@
-"""MMTube On-Demand Downloader (FormatPicker + Cookies + WARP + PO Token)."""
+"""MMTube On-Demand Downloader (FormatPicker + Cookies + EJS + WARP + PO Token)."""
 from __future__ import annotations
 
 import base64
@@ -120,11 +120,16 @@ def _extractor_args(
     platform = detect_platform(url)
     if platform == "YOUTUBE":
         if has_cookies:
-            # Default + web/mweb clients support cookies cleanly
-            return ["--extractor-args", "youtube:player_client=web,mweb,tv;formats=duplicate"]
+            # Avoid tv / tv_downgraded which trigger "The page needs to be reloaded"
+            return [
+                "--remote-components", "ejs:github",
+                "--extractor-args",
+                "youtube:player_client=default,web_safari,web_embedded,-tv,-tv_downgraded;formats=duplicate",
+            ]
         return [
+            "--remote-components", "ejs:github",
             "--extractor-args",
-            "youtube:player_client=android_vr,tv_downgraded,web;formats=duplicate",
+            "youtube:player_client=android_vr,web_safari,web;formats=duplicate",
         ]
     if platform == "TIKTOK":
         if tiktok_profile == 1:
@@ -333,7 +338,6 @@ def probe_media(
     cookies_path: str | None = None,
 ) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
-    # Each attempt: (label, tiktok_profile, cookies_path_or_None, use_proxy, timeout_sec)
     attempts: list[tuple[str, int, str | None, bool, int]] = []
     if platform == "TIKTOK":
         for p in dict.fromkeys([TIKTOK_PROFILE, 1, 2]):
@@ -393,7 +397,6 @@ def probe_media(
         errors.append(f"{label}: {err_line}")
 
     if info is None:
-        # Prefer first non-timeout error so real YouTube error is never hidden
         real_errs = [e for e in errors if "timed out" not in e]
         summary = real_errs[0] if real_errs else (errors[0] if errors else "unknown error")
         raise RuntimeError(f"Metadata error: {summary}")
