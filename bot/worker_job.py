@@ -68,43 +68,56 @@ def _progress_bar(pct: float, width: int = 10) -> str:
 
 
 class _StatusUpdater:
+    """Status updater with Feature #97 Smart FloodWait (429) Auto-Backoff."""
+
     def __init__(self, bot_token: str, chat_id: int, message_id: int) -> None:
         self.bot_token = bot_token
         self.chat_id = chat_id
         self.message_id = message_id
         self._last_text = ""
+        self._backoff_until = 0.0
 
-    def update(self, text: str) -> None:
+    def update(self, text: str, important: bool = False) -> None:
         if text == self._last_text:
             return
+        now = time.monotonic()
+        if not important and now < self._backoff_until:
+            return
+        if important and now < self._backoff_until:
+            time.sleep(min(30.0, self._backoff_until - now))
         self._last_text = text
-        if not self.message_id:
+
+        endpoint = "editMessageText" if self.message_id else "sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if self.message_id:
+            payload["message_id"] = self.message_id
+
+        for attempt in range(3):
             try:
-                requests.post(
-                    f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
-                    json={
-                        "chat_id": self.chat_id,
-                        "text": text,
-                        "disable_web_page_preview": True,
-                    },
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/{endpoint}",
+                    json=payload,
                     timeout=15,
                 )
+                if resp.status_code == 429:
+                    retry_after = int(
+                        (resp.json().get("parameters") or {}).get("retry_after") or 3
+                    )
+                    self._backoff_until = time.monotonic() + retry_after + 1
+                    if important:
+                        time.sleep(min(30, retry_after + 1))
+                        continue
+                    return
+                return
             except Exception as exc:  # noqa: BLE001
-                logger.warning("sendMessage failed: %s", exc)
-            return
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
-                json={
-                    "chat_id": self.chat_id,
-                    "message_id": self.message_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("editMessageText failed: %s", exc)
+                logger.warning("%s failed: %s", endpoint, exc)
+                if not important or attempt == 2:
+                    return
+                time.sleep(1.5 * (attempt + 1))
 
 
 def run_speedtest(status: _StatusUpdater) -> None:
