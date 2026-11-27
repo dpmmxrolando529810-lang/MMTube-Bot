@@ -220,6 +220,29 @@ def parse_cookies_expiry(cookies_path: str | None) -> str:
     )
 
 
+def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, caption: str) -> None:
+    """Save Telegram file_id to Cloudflare Worker KV cache (0.5s instant resend for next users)."""
+    secret = os.environ.get("WEBHOOK_SECRET", "").strip()
+    if not file_id or not secret:
+        return
+    try:
+        from urllib.parse import urlparse
+        wh = requests.get(f"https://api.telegram.org/bot{bot_token}/getWebhookInfo", timeout=10).json()
+        wh_url = (wh.get("result") or {}).get("url") or ""
+        if not wh_url:
+            return
+        parsed = urlparse(wh_url)
+        cache_url = f"{parsed.scheme}://{parsed.netloc}/cache"
+        requests.post(
+            cache_url,
+            headers={"X-Cache-Secret": secret},
+            json={"url": url, "mode": mode, "file_id": file_id, "caption": caption},
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Cache save skipped: %s", exc)
+
+
 def run_all_in_one_diag(bot_token: str, raw_meta: str, status: _StatusUpdater) -> None:
     """Feature #99: One-Click All-in-One Diagnostic (Ping + Webhook + Cookies + Speedtest + Usage)."""
     parts = raw_meta.split("|") if raw_meta.startswith("diag|") else []
@@ -441,8 +464,9 @@ def main() -> int:
             )
 
         t_up = time.monotonic()
+        file_id = None
         if has_mtproto:
-            asyncio.run(
+            file_id = asyncio.run(
                 upload_via_mtproto(
                     bot_token=bot_token,
                     api_id=int(api_id_raw),
@@ -458,7 +482,7 @@ def main() -> int:
                 )
             )
         else:
-            upload_via_bot_api(
+            file_id = upload_via_bot_api(
                 bot_token=bot_token,
                 chat_id=chat_id,
                 path=media_path,
@@ -469,6 +493,7 @@ def main() -> int:
             )
 
         up_sec = max(1, int(time.monotonic() - t_up))
+        save_to_cache(bot_token, url, mode, file_id, caption)
         avg_dl = size / max(1, dl_sec)
         avg_up = size / max(1, up_sec)
         status.update(
