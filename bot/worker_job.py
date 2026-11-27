@@ -220,6 +220,84 @@ def parse_cookies_expiry(cookies_path: str | None) -> str:
     )
 
 
+def run_all_in_one_diag(bot_token: str, raw_meta: str, status: _StatusUpdater) -> None:
+    """Feature #99: One-Click All-in-One Diagnostic (Ping + Webhook + Cookies + Speedtest + Usage)."""
+    parts = raw_meta.split("|") if raw_meta.startswith("diag|") else []
+    bot_user = parts[1] if len(parts) > 1 else "MMTubeBot"
+    ping_ms = parts[2] if len(parts) > 2 else "?"
+    usage_txt = parts[3] if len(parts) > 3 else "Public Unlimited"
+
+    status.update("🩺 All-in-One Test — Webhook, Cookies နဲ့ Speedtest စစ်နေပါတယ်…")
+
+    # 1. Webhook Check
+    wh_line = "❌ Webhook မသိရ"
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{bot_token}/getWebhookInfo", timeout=15).json()
+        info = r.get("result") or {}
+        if info.get("url") and not info.get("last_error_message"):
+            wh_line = f"✅ Online (pending: {info.get('pending_update_count', 0)})"
+        elif info.get("last_error_message"):
+            wh_line = f"⚠️ {info['last_error_message'][:80]}"
+        else:
+            wh_line = "❌ Webhook မချိတ်ထားပါ"
+    except Exception as exc:  # noqa: BLE001
+        wh_line = f"❌ {exc}"
+
+    # 2. Cookies Expiry Check
+    ck_path = prepare_cookies_file()
+    try:
+        ck_raw = parse_cookies_expiry(ck_path)
+        ck_lines = [l.strip() for l in ck_raw.splitlines() if l.strip()]
+        ck_summary = " | ".join(ck_lines[1:3]) if len(ck_lines) >= 3 else ck_lines[-1]
+    finally:
+        if ck_path and ck_path.startswith(tempfile.gettempdir()):
+            Path(ck_path).unlink(missing_ok=True)
+
+    # 3. Runner Speedtest
+    spd_line = "❌ Speedtest မအောင်မြင်ပါ"
+    try:
+        hdrs = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+        dl_bytes = 25 * 1024 * 1024
+        t0 = time.monotonic()
+        got = 0
+        with requests.get(
+            f"https://speed.cloudflare.com/__down?bytes={dl_bytes}",
+            headers=hdrs,
+            stream=True,
+            timeout=(10, 15),
+        ) as r_dl:
+            r_dl.raise_for_status()
+            for chunk in r_dl.iter_content(chunk_size=512 * 1024):
+                got += len(chunk)
+                if time.monotonic() - t0 > 18:
+                    break
+        dl_mbps = (got * 8) / max(0.05, time.monotonic() - t0) / 1_000_000
+
+        up_bytes = 10 * 1024 * 1024
+        t1 = time.monotonic()
+        r_up = requests.post(
+            "https://speed.cloudflare.com/__up",
+            headers=hdrs,
+            data=b"\x00" * up_bytes,
+            timeout=(10, 20),
+        )
+        r_up.raise_for_status()
+        up_mbps = (up_bytes * 8) / max(0.05, time.monotonic() - t1) / 1_000_000
+        spd_line = f"⬇️ {dl_mbps:.0f} Mbps ({dl_mbps/8:.1f} MB/s) · ⬆️ {up_mbps:.0f} Mbps ({up_mbps/8:.1f} MB/s)"
+    except Exception as exc:  # noqa: BLE001
+        spd_line = f"❌ {str(exc)[:80]}"
+
+    status.update(
+        f"🩺 All-in-One Test ရလဒ် ({bot_user})\n\n"
+        f"⚡ Ping: {ping_ms} ms\n"
+        f"🌐 Webhook: {wh_line}\n"
+        f"🍪 Cookies: {ck_summary}\n"
+        f"🚀 Speed: {spd_line}\n"
+        f"📊 GitHub: {usage_txt}",
+        important=True,
+    )
+
+
 def _quality_label(info, mode: str) -> str:
     if mode == "audio":
         return "Original Max Audio"
@@ -245,6 +323,14 @@ def main() -> int:
     chat_id = int(chat_id_raw)
     message_id = int(message_id_raw or 0)
     status = _StatusUpdater(bot_token, chat_id, message_id)
+
+    # Feature #99: All-in-One Diagnostic
+    if mode == "diag":
+        try:
+            run_all_in_one_diag(bot_token, raw_url, status)
+        except Exception as exc:  # noqa: BLE001
+            status.update(f"❌ All-in-One Test မအောင်မြင်ပါ: {exc}", important=True)
+        return 0
 
     # Feature #78: Speedtest
     if mode == "speedtest":
