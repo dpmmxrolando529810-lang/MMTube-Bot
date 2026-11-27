@@ -1,8 +1,4 @@
-"""MMTube On-Demand Downloader — 100% port of Android FormatPicker.kt, ExtractorArgs.kt & UrlUtils.kt.
-
-Supports YouTube, TikTok (No Watermark), and Facebook at real maximum quality
-with multi-fragment maximum download speed and stream-copy merging.
-"""
+"""MMTube On-Demand Downloader (FormatPicker + WARP + PO Token + Cookies fallback)."""
 from __future__ import annotations
 
 import base64
@@ -19,6 +15,7 @@ from urllib.parse import urlparse
 logger = logging.getLogger("mmtube.downloader")
 
 YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
+YT_PROXY = os.environ.get("MMTube_YT_PROXY", "").strip()
 NO_WATERMARK = os.environ.get("MMTube_NO_WATERMARK", "1") != "0"
 WATERMARK_POLICY = os.environ.get("MMTube_WATERMARK_POLICY", "strict").lower()
 TIKTOK_PROFILE = int(os.environ.get("MMTube_TIKTOK_PROFILE", "0") or 0)
@@ -39,26 +36,7 @@ def extract_url(text: str | None) -> str | None:
     return match.group(0).rstrip(_TRIM_CHARS)
 
 
-def normalize_url(raw: str | None) -> str | None:
-    """Port of UrlUtils.normalize + platform allowlist (YouTube, TikTok, Facebook)."""
-    candidate = extract_url(raw) or (raw or "").strip()
-    if not candidate:
-        return None
-    if candidate.lower().startswith("www."):
-        candidate = "https://" + candidate
-    elif not candidate.lower().startswith(("http://", "https://")):
-        return None
-    parsed = urlparse(candidate)
-    host = (parsed.hostname or "").lower()
-    if "." not in host or parsed.scheme.lower() not in ("http", "https"):
-        return None
-    if detect_platform(candidate) is None:
-        return None
-    return candidate
-
-
 def detect_platform(url: str) -> str | None:
-    """Port of UrlUtils.detectPlatform — accepts all mobile & short domains."""
     host = (urlparse(url).hostname or "").lower()
     if (
         host == "youtu.be"
@@ -81,23 +59,47 @@ def detect_platform(url: str) -> str | None:
     return None
 
 
-def prepare_cookies_file() -> str | None:
-    """Load cookies from MMTube_COOKIES_FILE or base64 secret MMTube_COOKIES_B64."""
-    direct_path = os.environ.get("MMTube_COOKIES_FILE", "").strip()
-    if direct_path and os.path.isfile(direct_path):
-        return direct_path
-    b64 = os.environ.get("MMTube_COOKIES_B64", "").strip()
-    if not b64:
+def normalize_url(raw: str | None) -> str | None:
+    candidate = extract_url(raw) or (raw or "").strip()
+    if not candidate:
         return None
+    if candidate.lower().startswith("www."):
+        candidate = "https://" + candidate
+    elif not candidate.lower().startswith(("http://", "https://")):
+        return None
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").lower()
+    if "." not in host or parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if detect_platform(candidate) is None:
+        return None
+    return candidate
+
+
+def prepare_cookies_file() -> str | None:
+    direct = os.environ.get("MMTube_COOKIES_FILE", "").strip()
+    if direct and os.path.isfile(direct):
+        return direct
+    val = os.environ.get("MMTube_COOKIES_B64", "").strip()
+    if not val:
+        return None
+    tmp = Path(tempfile.gettempdir()) / "mmtube_cookies.txt"
     try:
-        raw = base64.b64decode(b64)
-        tmp = Path(tempfile.gettempdir()) / "mmtube_cookies.txt"
-        tmp.write_bytes(raw)
+        if "\t" in val or val.startswith("#"):
+            tmp.write_text(val + "\n", encoding="utf-8")
+        else:
+            tmp.write_bytes(base64.b64decode(val))
         tmp.chmod(0o600)
         return str(tmp)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to decode MMTube_COOKIES_B64: %s", exc)
+        logger.warning("Failed to load MMTube_COOKIES_B64: %s", exc)
         return None
+
+
+def _proxy_options(url: str) -> list[str]:
+    if YT_PROXY and detect_platform(url) == "YOUTUBE":
+        return ["--proxy", YT_PROXY]
+    return []
 
 
 def _cookie_options(cookies_path: str | None) -> list[str]:
@@ -107,20 +109,22 @@ def _cookie_options(cookies_path: str | None) -> list[str]:
 
 
 def _extractor_args(url: str, tiktok_profile: int = TIKTOK_PROFILE) -> list[str]:
-    """Port of ExtractorArgs.kt."""
     platform = detect_platform(url)
     if platform == "YOUTUBE":
         return [
             "--extractor-args",
-            "youtube:player_client=android,ios,tv,web_safari,mweb;formats=duplicate",
+            "youtube:player_client=web,android_vr,tv_downgraded;formats=duplicate",
         ]
     if platform == "TIKTOK":
         if tiktok_profile == 1:
-            return ["--extractor-args", "tiktok:api_hostname=api22-normal-c-alisg.tiktokv.com"]
+            return [
+                "--extractor-args",
+                "tiktok:api_hostname=api22-normal-c-alisg.tiktokv.com",
+            ]
         if tiktok_profile == 2:
             return [
                 "--extractor-args",
-                "tiktok:app_name=trill;app_version=34.1.2;manifest_app_version=2023401020;aid=1180",
+                "tiktok:app_name=trill;app_version=34.1.2;aid=1180",
             ]
     return []
 
@@ -141,7 +145,8 @@ def _is_hdr(fmt: dict) -> bool:
 
 def _bit_depth(fmt: dict) -> int:
     vcodec = (fmt.get("vcodec") or "").lower()
-    if "vp9.2" in vcodec or ".10." in vcodec or "10bit" in (fmt.get("format_note") or "").lower():
+    note = (fmt.get("format_note") or "").lower()
+    if "vp9.2" in vcodec or ".10." in vcodec or "10bit" in note:
         return 10
     return 8
 
@@ -153,8 +158,7 @@ def _is_progressive(fmt: dict) -> bool:
     )
 
 
-def score_format(fmt: dict, duration: int, hdr_supported: bool = HDR_SUPPORTED) -> float:
-    """100% port of FormatPicker.score() from Android app."""
+def score_format(fmt: dict, duration: int) -> float:
     height = int(fmt.get("height") or 0)
     if height <= 0 or (fmt.get("vcodec") or "none") == "none":
         return -1.0
@@ -163,7 +167,10 @@ def score_format(fmt: dict, duration: int, hdr_supported: bool = HDR_SUPPORTED) 
     if bitrate <= 0:
         size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
         if size:
-            bitrate = (float(size) * 8.0 / max(1, duration) / 1000.0) if duration > 0 else (float(size) / 120_000.0)
+            if duration > 0:
+                bitrate = float(size) * 8.0 / max(1, duration) / 1000.0
+            else:
+                bitrate = float(size) / 120_000.0
     if bitrate <= 0:
         return -1.0
 
@@ -175,7 +182,7 @@ def score_format(fmt: dict, duration: int, hdr_supported: bool = HDR_SUPPORTED) 
     fps_bonus = 1.18 if fps >= 50 else (1.06 if fps >= 30 else 1.0)
 
     hdr = _is_hdr(fmt)
-    hdr_bonus = (1.22 if hdr_supported else 0.94) if hdr else 1.0
+    hdr_bonus = (1.22 if HDR_SUPPORTED else 0.94) if hdr else 1.0
 
     vcodec = (fmt.get("vcodec") or "").lower()
     if vcodec.startswith("av01"):
@@ -187,31 +194,31 @@ def score_format(fmt: dict, duration: int, hdr_supported: bool = HDR_SUPPORTED) 
     else:
         codec_bonus = 1.0
 
-    ten_bit_bonus = 1.06 if (not hdr and _bit_depth(fmt) >= 10) else 1.0
-    watermark_bonus = 0.25 if _is_watermarked(fmt) else 1.0
+    ten_bit = 1.06 if (not hdr and _bit_depth(fmt) >= 10) else 1.0
+    wm_bonus = 0.25 if _is_watermarked(fmt) else 1.0
 
     fid = (fmt.get("format_id") or "").lower()
     note = (fmt.get("format_note") or "").lower()
-    no_ratelimit_bonus = 1.08 if ("no_ratelimit" in fid or "no ratelimit" in note) else 1.0
+    rl_bonus = 1.08 if ("no_ratelimit" in fid or "no ratelimit" in note) else 1.0
     hd_bonus = 1.05 if ("hd" in fid or "hd" in note) else 1.0
-    source_bonus = 1.06 if ("original" in note or "source" in note) else 1.0
+    src_bonus = 1.06 if ("original" in note or "source" in note) else 1.0
 
     closeness = 1.0 / (1.0 + abs(per_pixel - 0.16) / 0.16)
-    bpp_factor = (0.85 + 0.15 * closeness) * (0.82 if per_pixel > 0.5 else 1.0)
-    height_factor = 1.0 + min(height, 4320) / 9000.0
+    bpp = (0.85 + 0.15 * closeness) * (0.82 if per_pixel > 0.5 else 1.0)
+    h_factor = 1.0 + min(height, 4320) / 9000.0
 
     return (
         (bitrate + per_pixel * 90.0)
         * fps_bonus
         * hdr_bonus
         * codec_bonus
-        * ten_bit_bonus
-        * watermark_bonus
-        * no_ratelimit_bonus
+        * ten_bit
+        * wm_bonus
+        * rl_bonus
         * hd_bonus
-        * source_bonus
-        * bpp_factor
-        * height_factor
+        * src_bonus
+        * bpp
+        * h_factor
     )
 
 
@@ -225,38 +232,21 @@ class FormatChoice:
     audio_id: str
 
 
-def choose_best_formats(
-    formats: list[dict],
-    duration: int,
-    no_watermark: bool = NO_WATERMARK,
-    watermark_policy: str = WATERMARK_POLICY,
-) -> FormatChoice | None:
-    """100% port of FormatPicker.choose() including progressive fast-path."""
-    all_videos = [
+def choose_best_formats(formats: list[dict], duration: int) -> FormatChoice | None:
+    all_v = [
         f for f in formats
         if (f.get("vcodec") or "none") != "none" and int(f.get("height") or 0) > 0
     ]
-    if not all_videos:
+    if not all_v:
         return None
 
-    clean_videos = [f for f in all_videos if not _is_watermarked(f)]
-    watermarked_videos = [f for f in all_videos if _is_watermarked(f)]
+    clean_v = [f for f in all_v if not _is_watermarked(f)]
+    wm_v = [f for f in all_v if _is_watermarked(f)]
 
-    best_clean = max(clean_videos, key=lambda f: score_format(f, duration), default=None)
-    best_wm = max(watermarked_videos, key=lambda f: score_format(f, duration), default=None)
-
-    clean_tbr = float((best_clean or {}).get("tbr") or 0)
-    wm_tbr = float((best_wm or {}).get("tbr") or 0)
-    clean_much_worse = bool(best_clean and best_wm and clean_tbr > 0 and wm_tbr > 0 and clean_tbr < wm_tbr * 0.7)
-
-    if not no_watermark or watermark_policy == "quality":
-        pool = all_videos
-    elif not clean_videos:
-        pool = all_videos
-    elif watermark_policy == "balanced" and clean_much_worse:
-        pool = watermarked_videos
+    if not NO_WATERMARK or WATERMARK_POLICY == "quality" or not clean_v:
+        pool = all_v
     else:
-        pool = clean_videos
+        pool = clean_v
 
     ranked = sorted(pool, key=lambda f: score_format(f, duration), reverse=True)
     primary = ranked[0]
@@ -264,47 +254,52 @@ def choose_best_formats(
 
     audios = [
         f for f in formats
-        if (f.get("acodec") or "none") != "none" and (f.get("vcodec") or "none") == "none"
+        if (f.get("acodec") or "none") != "none"
+        and (f.get("vcodec") or "none") == "none"
     ]
-    best_audio = max(audios, key=lambda f: (float(f.get("abr") or 0), float(f.get("tbr") or 0)), default=None)
-    audio_id = str(best_audio.get("format_id")) if best_audio and best_audio.get("format_id") else "bestaudio"
+    best_a = max(
+        audios,
+        key=lambda f: (float(f.get("abr") or 0), float(f.get("tbr") or 0)),
+        default=None,
+    )
+    audio_id = str(best_a["format_id"]) if best_a and best_a.get("format_id") else "bestaudio"
 
-    primary_tbr = float(primary.get("tbr") or 0)
-    audio_tbr = float((best_audio or {}).get("tbr") or (best_audio or {}).get("abr") or 0)
-    combined_tbr = primary_tbr + audio_tbr
-    primary_height = int(primary.get("height") or 0)
+    p_tbr = float(primary.get("tbr") or 0)
+    a_tbr = float((best_a or {}).get("tbr") or (best_a or {}).get("abr") or 0)
+    comb = p_tbr + a_tbr
+    p_h = int(primary.get("height") or 0)
 
-    progressive_candidates = [
+    progs = [
         f for f in pool
         if _is_progressive(f)
         and str(f.get("protocol") or "").startswith("http")
         and "dash" not in str(f.get("protocol") or "")
         and "m3u8" not in str(f.get("protocol") or "")
-        and int(f.get("height") or 0) >= primary_height * 0.9
-        and (combined_tbr <= 0 or float(f.get("tbr") or 0) >= combined_tbr * 0.85)
+        and int(f.get("height") or 0) >= p_h * 0.9
+        and (comb <= 0 or float(f.get("tbr") or 0) >= comb * 0.85)
     ]
-    if progressive_candidates:
-        best_prog = max(progressive_candidates, key=lambda f: float(f.get("tbr") or 0))
+    if progs:
+        best_p = max(progs, key=lambda f: float(f.get("tbr") or 0))
         return FormatChoice(
-            format_spec=str(best_prog.get("format_id")),
-            height=int(best_prog.get("height") or 0),
-            fps=int(best_prog.get("fps") or 0),
+            format_spec=str(best_p.get("format_id")),
+            height=int(best_p.get("height") or 0),
+            fps=int(best_p.get("fps") or 0),
             complete=True,
             watermark_only=chosen_wm,
             audio_id=audio_id,
         )
 
-    primary_id = str(primary.get("format_id"))
+    pid = str(primary.get("format_id"))
     if _is_progressive(primary):
-        spec = primary_id
+        spec = pid
         complete = True
     else:
-        spec = f"{primary_id}+{audio_id}/bestvideo+bestaudio/best"
+        spec = f"{pid}+{audio_id}/bestvideo+bestaudio/best"
         complete = False
 
     return FormatChoice(
         format_spec=spec,
-        height=primary_height,
+        height=p_h,
         fps=int(primary.get("fps") or 0),
         complete=complete,
         watermark_only=chosen_wm,
@@ -320,20 +315,32 @@ class ProbeInfo:
     duration: int
     platform: str
     choice: FormatChoice | None
+    used_cookies: bool = False
 
 
-def probe_media(url: str, cookies_path: str | None = None, timeout: int = 60) -> ProbeInfo:
-    """Inspect URL metadata and run app-equivalent format selection."""
+def probe_media(
+    url: str,
+    cookies_path: str | None = None,
+    timeout: int = 60,
+) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
-    profiles_to_try = [TIKTOK_PROFILE, 1, 2] if platform == "TIKTOK" else [0]
-    seen: list[int] = []
-    for p in profiles_to_try:
-        if p not in seen:
-            seen.append(p)
+    attempts: list[tuple[int, str | None]] = []
+    if platform == "TIKTOK":
+        for p in dict.fromkeys([TIKTOK_PROFILE, 1, 2]):
+            attempts.append((p, None))
+    elif platform == "YOUTUBE":
+        # Pass 1: Zero-Cookie WARP + PO Token + Deno
+        attempts.append((0, None))
+        # Pass 2: Automatic fallback to cookies if configured
+        if cookies_path:
+            attempts.append((0, cookies_path))
+    else:
+        attempts.append((0, cookies_path))
 
     last_err = "unknown error"
     info = None
-    for profile in seen:
+    used_ck = False
+    for profile, ck in attempts:
         cmd = (
             [
                 YTDLP_BIN,
@@ -346,13 +353,15 @@ def probe_media(url: str, cookies_path: str | None = None, timeout: int = 60) ->
                 "--retries", "3",
                 "--extractor-retries", "3",
             ]
-            + _cookie_options(cookies_path)
+            + _proxy_options(url)
+            + _cookie_options(ck)
             + _extractor_args(url, profile)
             + [url]
         )
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if proc.returncode == 0 and proc.stdout.strip():
             info = json.loads(proc.stdout.splitlines()[0])
+            used_ck = bool(ck)
             break
         last_err = (proc.stderr or "probe failed").strip()[-350:]
 
@@ -360,16 +369,20 @@ def probe_media(url: str, cookies_path: str | None = None, timeout: int = 60) ->
         raise RuntimeError(f"Metadata error: {last_err}")
 
     duration = int(info.get("duration") or 0)
-    formats = info.get("formats") or []
-    choice = choose_best_formats(formats, duration)
+    choice = choose_best_formats(info.get("formats") or [], duration)
+    title = (info.get("title") or "MMTube Media")[:120]
+    uploader = (
+        info.get("uploader") or info.get("channel") or info.get("uploader_id") or ""
+    )[:60]
 
     return ProbeInfo(
         url=url,
-        title=(info.get("title") or "MMTube Media")[:120],
-        uploader=(info.get("uploader") or info.get("channel") or info.get("uploader_id") or "")[:60],
+        title=title,
+        uploader=uploader,
         duration=duration,
         platform=platform,
         choice=choice,
+        used_cookies=used_ck,
     )
 
 
@@ -379,9 +392,9 @@ def download_media(
     out_dir: Path,
     cookies_path: str | None = None,
 ) -> Path:
-    """Download max quality video (stream copy) or 320k MP3 audio at max speed."""
     out_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(out_dir / "mmtube_media.%(ext)s")
+    ck = cookies_path if probe.used_cookies else None
 
     cmd = (
         [
@@ -399,15 +412,16 @@ def download_media(
             "--fragment-retries", "30",
             "--retries", "10",
         ]
-        + _cookie_options(cookies_path)
+        + _proxy_options(probe.url)
+        + _cookie_options(ck)
         + _extractor_args(probe.url)
         + ["-o", out_template]
     )
 
     if mode == "audio":
-        audio_id = probe.choice.audio_id if probe.choice else "bestaudio"
+        aid = probe.choice.audio_id if probe.choice else "bestaudio"
         cmd += [
-            "-f", f"{audio_id}/bestaudio/best",
+            "-f", f"{aid}/bestaudio/best",
             "-x",
             "--audio-format", "mp3",
             "--audio-quality", "0",
@@ -425,19 +439,18 @@ def download_media(
         ]
 
     cmd.append(probe.url)
-    logger.info("Running yt-dlp mode=%s platform=%s", mode, probe.platform)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or "Download failed").strip()[-400:])
 
-    candidates = [
+    skip_ext = (".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl")
+    files = [
         p for p in out_dir.glob("mmtube_media.*")
-        if p.is_file() and p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl")
+        if p.is_file() and p.suffix.lower() not in skip_ext
     ]
-    candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
-    if not candidates:
-        raise RuntimeError("Download finished but no output file was produced.")
-    result = candidates[0]
-    if result.stat().st_size == 0:
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)
+    if not files:
+        raise RuntimeError("No output file produced.")
+    if files[0].stat().st_size == 0:
         raise RuntimeError("Downloaded file is empty.")
-    return result
+    return files[0]
