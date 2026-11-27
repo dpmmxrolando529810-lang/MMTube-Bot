@@ -222,7 +222,7 @@ async def upload_via_mtproto(
     duration: int,
     caption: str,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
-) -> None:
+) -> str | None:
     """Upload up to 2 GB via Telethon MTProto with parallel connections + cryptg."""
     from telethon import TelegramClient
     from telethon.sessions import MemorySession
@@ -270,6 +270,7 @@ async def upload_via_mtproto(
                     await asyncio.sleep(wait_s)
             return await client.send_file(chat_id, **kwargs)
 
+        sent_msg = None
         if mode == "audio":
             attrs = [
                 DocumentAttributeAudio(
@@ -278,7 +279,7 @@ async def upload_via_mtproto(
                     performer=uploader[:60] or None,
                 )
             ]
-            await _send_with_backoff(
+            sent_msg = await _send_with_backoff(
                 file=uploaded,
                 caption=caption,
                 attributes=attrs,
@@ -296,7 +297,7 @@ async def upload_via_mtproto(
                     supports_streaming=True,
                 )
             ]
-            await _send_with_backoff(
+            sent_msg = await _send_with_backoff(
                 file=uploaded,
                 caption=caption,
                 attributes=attrs,
@@ -304,6 +305,13 @@ async def upload_via_mtproto(
                 supports_streaming=True,
                 force_document=False,
             )
+        try:
+            from telethon.utils import pack_bot_file_id
+            if sent_msg and sent_msg.media:
+                return pack_bot_file_id(sent_msg.media)
+        except Exception:
+            pass
+        return None
     finally:
         if thumb:
             thumb.unlink(missing_ok=True)
@@ -318,7 +326,7 @@ def upload_via_bot_api(
     title: str,
     uploader: str,
     caption: str,
-) -> None:
+) -> str | None:
     """Fallback standard Bot API upload for files <= 48 MB when API_ID/HASH not set."""
     endpoint = "sendAudio" if mode == "audio" else "sendVideo"
     field = "audio" if mode == "audio" else "video"
@@ -336,3 +344,6 @@ def upload_via_bot_api(
     payload = resp.json()
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram API error: {payload}")
+    res = payload.get("result") or {}
+    media = res.get("audio") or res.get("video") or res.get("document") or {}
+    return media.get("file_id")
