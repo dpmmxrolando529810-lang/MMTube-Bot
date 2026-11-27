@@ -37,6 +37,11 @@ jobs:
           cache: "pip"
           cache-dependency-path: "bot/requirements.txt"
 
+      - name: Set up Deno JS runtime
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Install FFmpeg
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
@@ -44,11 +49,45 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
 
-      - name: Install Python dependencies & latest yt-dlp
+      - name: Start Cloudflare WARP Proxy (Zero-Cookie YouTube)
+        continue-on-error: true
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor \
+            -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          CODENAME=$(lsb_release -cs)
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${CODENAME} main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          sudo systemctl enable --now warp-svc || true
+          sleep 2
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos connect
+          for i in $(seq 1 10); do
+            if curl -fsS -x socks5h://127.0.0.1:40000 \
+              https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              echo "MMTube_YT_PROXY=socks5h://127.0.0.1:40000" >> "$GITHUB_ENV"
+              echo "WARP proxy ready"
+              exit 0
+            fi
+            sleep 1
+          done
+
+      - name: Start PO Token server (bgutil)
+        continue-on-error: true
+        run: |
+          docker run --name bgutil-provider -d --init \
+            -p 127.0.0.1:4416:4416 \
+            brainicism/bgutil-ytdlp-pot-provider
+          sleep 3
+
+      - name: Install Python dependencies, yt-dlp & POT plugin
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r bot/requirements.txt
-          python -m pip install --upgrade yt-dlp
+          python -m pip install --upgrade yt-dlp bgutil-ytdlp-pot-provider
 
       - name: Run download & 2 GB parallel upload
         env:
