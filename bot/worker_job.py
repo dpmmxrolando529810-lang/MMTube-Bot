@@ -108,33 +108,40 @@ class _StatusUpdater:
 
 
 def run_speedtest(status: _StatusUpdater) -> None:
-    """Feature #78: Benchmark GitHub Runner download & upload Mbps via Cloudflare."""
+    """Feature #78: Fast Runner download & upload Mbps benchmark (never hangs)."""
     status.update("⚡ Runner Download & Upload Speedtest စမ်းနေပါတယ်…")
+    hdrs = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
     t_ping = time.monotonic()
-    requests.get("https://speed.cloudflare.com/__down?bytes=0", timeout=15)
+    requests.get("https://speed.cloudflare.com/__down?bytes=0", headers=hdrs, timeout=(8, 10))
     ping_ms = int((time.monotonic() - t_ping) * 1000)
 
-    dl_bytes = 50 * 1024 * 1024  # 50 MB
+    dl_bytes = 25 * 1024 * 1024  # 25 MB
     t0 = time.monotonic()
-    r_dl = requests.get(
-        f"https://speed.cloudflare.com/__down?bytes={dl_bytes}",
-        stream=True,
-        timeout=60,
-    )
     got = 0
-    for chunk in r_dl.iter_content(chunk_size=1024 * 1024):
-        got += len(chunk)
+    with requests.get(
+        f"https://speed.cloudflare.com/__down?bytes={dl_bytes}",
+        headers=hdrs,
+        stream=True,
+        timeout=(10, 15),
+    ) as r_dl:
+        r_dl.raise_for_status()
+        for chunk in r_dl.iter_content(chunk_size=512 * 1024):
+            got += len(chunk)
+            if time.monotonic() - t0 > 20:
+                break
     dl_sec = max(0.05, time.monotonic() - t0)
     dl_mbps = (got * 8) / dl_sec / 1_000_000
 
-    up_bytes = 20 * 1024 * 1024  # 20 MB
+    up_bytes = 10 * 1024 * 1024  # 10 MB
     t1 = time.monotonic()
-    requests.post(
+    r_up = requests.post(
         "https://speed.cloudflare.com/__up",
+        headers=hdrs,
         data=b"\x00" * up_bytes,
-        timeout=60,
+        timeout=(10, 20),
     )
+    r_up.raise_for_status()
     up_sec = max(0.05, time.monotonic() - t1)
     up_mbps = (up_bytes * 8) / up_sec / 1_000_000
 
