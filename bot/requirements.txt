@@ -2,3 +2,4 @@ yt-dlp>=2026.11.23
 telethon>=1.38.1
 cryptg>=0.4.0
 requests>=2.32.3
+mutagen
