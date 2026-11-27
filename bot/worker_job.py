@@ -1,4 +1,4 @@
-"""MMTube On-Demand GitHub Actions Worker."""
+"""MMTube On-Demand GitHub Actions Worker with Live Download & Upload Progress."""
 from __future__ import annotations
 
 import asyncio
@@ -40,38 +40,70 @@ def _fmt_bytes(size: int) -> str:
     return f"{max(1, size // 1024)} KB"
 
 
-def _tg_send(bot_token: str, chat_id: int, text: str) -> None:
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
-            timeout=20,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("sendMessage failed: %s", exc)
+def _fmt_speed(bps: float) -> str:
+    if bps <= 0:
+        return "…"
+    if bps >= 1024**2:
+        return f"{bps / 1024**2:.1f} MB/s"
+    return f"{bps / 1024:.0f} KB/s"
 
 
-def _tg_edit(bot_token: str, chat_id: int, message_id: int, text: str) -> None:
-    if not message_id:
-        _tg_send(bot_token, chat_id, text)
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{bot_token}/editMessageText",
-            json={
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
-            timeout=20,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("editMessageText failed: %s", exc)
+def _fmt_eta(seconds: int) -> str:
+    if seconds <= 0:
+        return "…"
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def _progress_bar(pct: float, width: int = 10) -> str:
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round(clamped / 100.0 * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class _StatusUpdater:
+    def __init__(self, bot_token: str, chat_id: int, message_id: int) -> None:
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self._last_text = ""
+
+    def update(self, text: str) -> None:
+        if text == self._last_text:
+            return
+        self._last_text = text
+        if not self.message_id:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
+                    json={
+                        "chat_id": self.chat_id,
+                        "text": text,
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=15,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sendMessage failed: %s", exc)
+            return
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
+                json={
+                    "chat_id": self.chat_id,
+                    "message_id": self.message_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("editMessageText failed: %s", exc)
 
 
 def _quality_label(info, mode: str) -> str:
@@ -99,14 +131,12 @@ def main() -> int:
     chat_id = int(chat_id_raw)
     message_id = int(message_id_raw or 0)
     mode = "audio" if mode in ("audio", "mp3") else "video"
+    status = _StatusUpdater(bot_token, chat_id, message_id)
 
     url = normalize_url(raw_url)
     if not url:
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
-            "❌ Link မမှန်ပါ။ YouTube / TikTok / Facebook link ပြန်ပို့ပေးပါ။",
+        status.update(
+            "❌ Link မမှန်ပါ။ YouTube / TikTok / Facebook link ပြန်ပို့ပေးပါ။"
         )
         return 0
 
@@ -115,12 +145,7 @@ def main() -> int:
     t0 = time.monotonic()
 
     try:
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
-            "🔍 အမြင့်ဆုံး Quality စစ်ဆေးနေပါတယ်…",
-        )
+        status.update("🔍 အမြင့်ဆုံး Quality စစ်ဆေးနေပါတယ်…")
         info = probe_media(url, cookies_path=cookies_path)
         quality_label = _quality_label(info, mode)
 
@@ -128,17 +153,36 @@ def main() -> int:
         if mode == "video" and info.choice and info.choice.watermark_only:
             wm_note = "\n⚠️ Watermark မပါတဲ့ source မရှိလို့ ရှိတဲ့အမြင့်ဆုံးကို ယူထားပါတယ်။"
 
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
-            f"📥 ဒေါင်းလုဒ်ဆွဲနေပါတယ်…\n\n"
+        header = (
             f"📌 {info.title}\n"
-            f"🌐 {info.platform} · 📺 {quality_label}{wm_note}",
+            f"🌐 {info.platform} · 📺 {quality_label}{wm_note}"
         )
+        status.update(f"📥 ဒေါင်းလုဒ်စတင်နေပါတယ်…\n\n{header}")
+
+        def on_dl_progress(
+            pct: float, done_b: int, tot_b: int, spd: float, eta: int
+        ) -> None:
+            bar = _progress_bar(pct)
+            size_txt = (
+                f"{_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}"
+                if tot_b > 0
+                else _fmt_bytes(done_b)
+            )
+            status.update(
+                f"📥 ဒေါင်းလုဒ်ဆွဲနေပါတယ်…\n\n"
+                f"{header}\n\n"
+                f"[{bar}] {pct:.1f}%\n"
+                f"📦 {size_txt}\n"
+                f"⚡ Download Speed: {_fmt_speed(spd)}\n"
+                f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
+            )
 
         media_path = download_media(
-            info, mode, work_dir, cookies_path=cookies_path
+            info,
+            mode,
+            work_dir,
+            cookies_path=cookies_path,
+            on_progress=on_dl_progress,
         )
         size = media_path.stat().st_size
         dl_sec = max(1, int(time.monotonic() - t0))
@@ -146,21 +190,15 @@ def main() -> int:
         has_mtproto = bool(api_id_raw and api_hash)
         max_allowed = MAX_MTPROTO_BYTES if has_mtproto else MAX_BOT_API_BYTES
         if size > max_allowed:
-            _tg_edit(
-                bot_token,
-                chat_id,
-                message_id,
+            status.update(
                 f"⚠️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) က "
-                f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။",
+                f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။"
             )
             return 0
 
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
-            f"📤 Telegram ထဲ Upload ပို့နေပါတယ်… ({_fmt_bytes(size)})\n"
-            f"📌 {info.title}",
+        status.update(
+            f"📤 Telegram ထဲ Upload စတင်နေပါတယ်… ({_fmt_bytes(size)})\n\n"
+            f"{header}"
         )
 
         if mode == "audio":
@@ -169,6 +207,19 @@ def main() -> int:
             caption = (
                 f"🎬 {info.title}\n"
                 f"🌐 {info.platform} · 📺 {quality_label} · {_fmt_bytes(size)}"
+            )
+
+        def on_up_progress(
+            pct: float, done_b: int, tot_b: int, spd: float, eta: int
+        ) -> None:
+            bar = _progress_bar(pct)
+            status.update(
+                f"📤 Telegram ထဲ Upload ပို့နေပါတယ်…\n\n"
+                f"{header}\n\n"
+                f"[{bar}] {pct:.1f}%\n"
+                f"📦 {_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}\n"
+                f"⚡ Upload Speed: {_fmt_speed(spd)}\n"
+                f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
             )
 
         t_up = time.monotonic()
@@ -185,6 +236,7 @@ def main() -> int:
                     uploader=info.uploader,
                     duration=info.duration,
                     caption=caption,
+                    on_progress=on_up_progress,
                 )
             )
         else:
@@ -199,12 +251,13 @@ def main() -> int:
             )
 
         up_sec = max(1, int(time.monotonic() - t_up))
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
+        avg_dl = size / max(1, dl_sec)
+        avg_up = size / max(1, up_sec)
+        status.update(
             f"✅ ပြီးပါပြီ ({_fmt_bytes(size)})\n"
-            f"⚡ Download: {dl_sec}s · Upload: {up_sec}s",
+            f"📺 {quality_label} · 🌐 {info.platform}\n"
+            f"⬇️ Download: {_fmt_eta(dl_sec)} ({_fmt_speed(avg_dl)})\n"
+            f"⬆️ Upload: {_fmt_eta(up_sec)} ({_fmt_speed(avg_up)})"
         )
         return 0
 
@@ -216,12 +269,7 @@ def main() -> int:
         low = err_short.lower()
         if "sign in to confirm" in low or "bot" in low:
             hint = "\n\n💡 YouTube bot-check မိနေပါတယ်။ GitHub Secrets ထဲမှာ MMTube_COOKIES_B64 ထည့်ပေးပါ။"
-        _tg_edit(
-            bot_token,
-            chat_id,
-            message_id,
-            f"❌ မအောင်မြင်ပါ:\n{err_short}{hint}",
-        )
+        status.update(f"❌ မအောင်မြင်ပါ:\n{err_short}{hint}")
         return 0
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
