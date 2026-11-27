@@ -1,4 +1,4 @@
-"""MMTube On-Demand Downloader (FormatPicker + WARP + PO Token + Cookies fallback)."""
+"""MMTube On-Demand Downloader (FormatPicker + Cookies + WARP + PO Token)."""
 from __future__ import annotations
 
 import base64
@@ -241,8 +241,6 @@ def choose_best_formats(formats: list[dict], duration: int) -> FormatChoice | No
         return None
 
     clean_v = [f for f in all_v if not _is_watermarked(f)]
-    wm_v = [f for f in all_v if _is_watermarked(f)]
-
     if not NO_WATERMARK or WATERMARK_POLICY == "quality" or not clean_v:
         pool = all_v
     else:
@@ -316,31 +314,37 @@ class ProbeInfo:
     platform: str
     choice: FormatChoice | None
     used_cookies: bool = False
+    used_proxy: bool = False
 
 
 def probe_media(
     url: str,
     cookies_path: str | None = None,
-    timeout: int = 60,
+    timeout: int = 40,
 ) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
-    attempts: list[tuple[int, str | None]] = []
+    attempts: list[tuple[int, str | None, bool]] = []
     if platform == "TIKTOK":
         for p in dict.fromkeys([TIKTOK_PROFILE, 1, 2]):
-            attempts.append((p, None))
+            attempts.append((p, None, False))
     elif platform == "YOUTUBE":
-        # Pass 1: Zero-Cookie WARP + PO Token + Deno
-        attempts.append((0, None))
-        # Pass 2: Automatic fallback to cookies if configured
         if cookies_path:
-            attempts.append((0, cookies_path))
+            attempts.append((0, cookies_path, False))
+        if YT_PROXY:
+            attempts.append((0, None, True))
+            if cookies_path:
+                attempts.append((0, cookies_path, True))
+        if not cookies_path:
+            attempts.append((0, None, False))
     else:
-        attempts.append((0, cookies_path))
+        attempts.append((0, cookies_path, False))
 
     last_err = "unknown error"
     info = None
     used_ck = False
-    for profile, ck in attempts:
+    used_px = False
+    for profile, ck, use_px in attempts:
+        px_args = _proxy_options(url) if use_px else []
         cmd = (
             [
                 YTDLP_BIN,
@@ -349,19 +353,26 @@ def probe_media(
                 "--no-warnings",
                 "--no-update",
                 "--no-check-formats",
-                "--socket-timeout", "20",
-                "--retries", "3",
-                "--extractor-retries", "3",
+                "--socket-timeout", "15",
+                "--retries", "2",
+                "--extractor-retries", "2",
             ]
-            + _proxy_options(url)
+            + px_args
             + _cookie_options(ck)
             + _extractor_args(url, profile)
             + [url]
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            last_err = "Request timed out (proxy/network slow)"
+            continue
         if proc.returncode == 0 and proc.stdout.strip():
             info = json.loads(proc.stdout.splitlines()[0])
             used_ck = bool(ck)
+            used_px = use_px
             break
         last_err = (proc.stderr or "probe failed").strip()[-350:]
 
@@ -383,6 +394,7 @@ def probe_media(
         platform=platform,
         choice=choice,
         used_cookies=used_ck,
+        used_proxy=used_px,
     )
 
 
@@ -395,6 +407,7 @@ def download_media(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(out_dir / "mmtube_media.%(ext)s")
     ck = cookies_path if probe.used_cookies else None
+    px_args = _proxy_options(probe.url) if probe.used_proxy else []
 
     cmd = (
         [
@@ -412,7 +425,7 @@ def download_media(
             "--fragment-retries", "30",
             "--retries", "10",
         ]
-        + _proxy_options(probe.url)
+        + px_args
         + _cookie_options(ck)
         + _extractor_args(probe.url)
         + ["-o", out_template]
