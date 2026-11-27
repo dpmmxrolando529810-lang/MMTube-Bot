@@ -79,9 +79,11 @@ def normalize_url(raw: str | None) -> str | None:
 def prepare_cookies_file() -> str | None:
     direct = os.environ.get("MMTube_COOKIES_FILE", "").strip()
     if direct and os.path.isfile(direct):
+        logger.info("Using cookies file path (%d bytes)", os.path.getsize(direct))
         return direct
     val = os.environ.get("MMTube_COOKIES_B64", "").strip()
     if not val:
+        logger.info("No MMTube_COOKIES_B64 secret configured")
         return None
     tmp = Path(tempfile.gettempdir()) / "mmtube_cookies.txt"
     try:
@@ -90,6 +92,8 @@ def prepare_cookies_file() -> str | None:
         else:
             tmp.write_bytes(base64.b64decode(val))
         tmp.chmod(0o600)
+        lines = len(tmp.read_text(encoding="utf-8", errors="ignore").splitlines())
+        logger.info("Loaded MMTube_COOKIES_B64 (%d bytes, %d lines)", tmp.stat().st_size, lines)
         return str(tmp)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to load MMTube_COOKIES_B64: %s", exc)
@@ -108,12 +112,19 @@ def _cookie_options(cookies_path: str | None) -> list[str]:
     return []
 
 
-def _extractor_args(url: str, tiktok_profile: int = TIKTOK_PROFILE) -> list[str]:
+def _extractor_args(
+    url: str,
+    tiktok_profile: int = TIKTOK_PROFILE,
+    has_cookies: bool = False,
+) -> list[str]:
     platform = detect_platform(url)
     if platform == "YOUTUBE":
+        if has_cookies:
+            # Default + web/mweb clients support cookies cleanly
+            return ["--extractor-args", "youtube:player_client=web,mweb,tv;formats=duplicate"]
         return [
             "--extractor-args",
-            "youtube:player_client=web,android_vr,tv_downgraded;formats=duplicate",
+            "youtube:player_client=android_vr,tv_downgraded,web;formats=duplicate",
         ]
     if platform == "TIKTOK":
         if tiktok_profile == 1:
@@ -320,30 +331,28 @@ class ProbeInfo:
 def probe_media(
     url: str,
     cookies_path: str | None = None,
-    timeout: int = 40,
 ) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
-    attempts: list[tuple[int, str | None, bool]] = []
+    # Each attempt: (label, tiktok_profile, cookies_path_or_None, use_proxy, timeout_sec)
+    attempts: list[tuple[str, int, str | None, bool, int]] = []
     if platform == "TIKTOK":
         for p in dict.fromkeys([TIKTOK_PROFILE, 1, 2]):
-            attempts.append((p, None, False))
+            attempts.append((f"tiktok-p{p}", p, None, False, 45))
     elif platform == "YOUTUBE":
         if cookies_path:
-            attempts.append((0, cookies_path, False))
+            attempts.append(("yt-direct-cookies", 0, cookies_path, False, 60))
         if YT_PROXY:
-            attempts.append((0, None, True))
-            if cookies_path:
-                attempts.append((0, cookies_path, True))
+            attempts.append(("yt-warp", 0, None, True, 25))
         if not cookies_path:
-            attempts.append((0, None, False))
+            attempts.append(("yt-direct", 0, None, False, 45))
     else:
-        attempts.append((0, cookies_path, False))
+        attempts.append(("direct", 0, cookies_path, False, 45))
 
-    last_err = "unknown error"
+    errors: list[str] = []
     info = None
     used_ck = False
     used_px = False
-    for profile, ck, use_px in attempts:
+    for label, profile, ck, use_px, t_sec in attempts:
         px_args = _proxy_options(url) if use_px else []
         cmd = (
             [
@@ -359,25 +368,35 @@ def probe_media(
             ]
             + px_args
             + _cookie_options(ck)
-            + _extractor_args(url, profile)
+            + _extractor_args(url, profile, has_cookies=bool(ck))
             + [url]
         )
+        logger.info("Probe attempt [%s] (timeout=%ss)", label, t_sec)
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout
+                cmd, capture_output=True, text=True, timeout=t_sec
             )
         except subprocess.TimeoutExpired:
-            last_err = "Request timed out (proxy/network slow)"
+            msg = f"{label}: timed out after {t_sec}s"
+            logger.warning(msg)
+            errors.append(msg)
             continue
         if proc.returncode == 0 and proc.stdout.strip():
             info = json.loads(proc.stdout.splitlines()[0])
             used_ck = bool(ck)
             used_px = use_px
+            logger.info("Probe succeeded via [%s]", label)
             break
-        last_err = (proc.stderr or "probe failed").strip()[-350:]
+        err_tail = (proc.stderr or "probe failed").strip().splitlines()
+        err_line = err_tail[-1][:220] if err_tail else "probe failed"
+        logger.warning("Attempt [%s] failed: %s", label, err_line)
+        errors.append(f"{label}: {err_line}")
 
     if info is None:
-        raise RuntimeError(f"Metadata error: {last_err}")
+        # Prefer first non-timeout error so real YouTube error is never hidden
+        real_errs = [e for e in errors if "timed out" not in e]
+        summary = real_errs[0] if real_errs else (errors[0] if errors else "unknown error")
+        raise RuntimeError(f"Metadata error: {summary}")
 
     duration = int(info.get("duration") or 0)
     choice = choose_best_formats(info.get("formats") or [], duration)
@@ -427,7 +446,7 @@ def download_media(
         ]
         + px_args
         + _cookie_options(ck)
-        + _extractor_args(probe.url)
+        + _extractor_args(probe.url, has_cookies=bool(ck))
         + ["-o", out_template]
     )
 
