@@ -1,7 +1,8 @@
-"""MMTube On-Demand GitHub Actions Worker with Live Download & Upload Progress."""
+"""MMTube On-Demand Worker — Video/Audio + Live Progress + /speedtest (#78) + /cookies (#83)."""
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import os
 import shutil
@@ -106,9 +107,102 @@ class _StatusUpdater:
             logger.warning("editMessageText failed: %s", exc)
 
 
+def run_speedtest(status: _StatusUpdater) -> None:
+    """Feature #78: Benchmark GitHub Runner download & upload Mbps via Cloudflare."""
+    status.update("⚡ Runner Download & Upload Speedtest စမ်းနေပါတယ်…")
+
+    t_ping = time.monotonic()
+    requests.get("https://speed.cloudflare.com/__down?bytes=0", timeout=15)
+    ping_ms = int((time.monotonic() - t_ping) * 1000)
+
+    dl_bytes = 50 * 1024 * 1024  # 50 MB
+    t0 = time.monotonic()
+    r_dl = requests.get(
+        f"https://speed.cloudflare.com/__down?bytes={dl_bytes}",
+        stream=True,
+        timeout=60,
+    )
+    got = 0
+    for chunk in r_dl.iter_content(chunk_size=1024 * 1024):
+        got += len(chunk)
+    dl_sec = max(0.05, time.monotonic() - t0)
+    dl_mbps = (got * 8) / dl_sec / 1_000_000
+
+    up_bytes = 20 * 1024 * 1024  # 20 MB
+    t1 = time.monotonic()
+    requests.post(
+        "https://speed.cloudflare.com/__up",
+        data=b"\x00" * up_bytes,
+        timeout=60,
+    )
+    up_sec = max(0.05, time.monotonic() - t1)
+    up_mbps = (up_bytes * 8) / up_sec / 1_000_000
+
+    status.update(
+        "⚡ GitHub Runner Speedtest ရလဒ်\n\n"
+        f"⬇️ Download: {dl_mbps:.1f} Mbps ({dl_mbps / 8:.1f} MB/s)\n"
+        f"⬆️ Upload: {up_mbps:.1f} Mbps ({up_mbps / 8:.1f} MB/s)\n"
+        f"🏓 Latency: {ping_ms} ms"
+    )
+
+
+def parse_cookies_expiry(cookies_path: str | None) -> str:
+    """Feature #83: Parse Netscape cookies.txt expiry dates without exposing secrets."""
+    if not cookies_path or not os.path.isfile(cookies_path):
+        return "⚠️ MMTube_COOKIES_B64 Secret မထည့်ရသေးပါ။"
+
+    key_names = {"SAPISID", "SID", "__Secure-3PSID", "__Secure-1PSID", "LOGIN_INFO"}
+    now_ts = int(time.time())
+    found: list[tuple[str, int]] = []
+    total_yt = 0
+
+    for line in Path(cookies_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _, _, _, exp_raw, name = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+        if "youtube" not in domain.lower() and "google" not in domain.lower():
+            continue
+        total_yt += 1
+        try:
+            exp_ts = int(float(exp_raw))
+        except ValueError:
+            exp_ts = 0
+        if name in key_names and exp_ts > 0:
+            found.append((name, exp_ts))
+
+    if total_yt == 0:
+        return "❌ Cookies ဖိုင်ထဲမှာ YouTube/Google cookies မတွေ့ပါ (Format ပြန်စစ်ပါ)။"
+
+    if not found:
+        return (
+            f"🍪 YouTube Cookies တွေ့ရှိ ({total_yt} ခု)\n"
+            "⚠️ Auth cookie (SAPISID/SID) မပါသေးပါ — Login ဝင်ပြီးမှ Export ပြန်ယူပါ။"
+        )
+
+    found.sort(key=lambda x: x[1])
+    earliest_name, earliest_ts = found[0]
+    latest_name, latest_ts = found[-1]
+    days_left = (earliest_ts - now_ts) // 86400
+    exp_date = datetime.datetime.fromtimestamp(earliest_ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+    max_date = datetime.datetime.fromtimestamp(latest_ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+    state = "❌ သက်တမ်းကုန်နေပြီ!" if days_left <= 0 else (f"⚠️ {days_left} ရက်ပဲ ကျန်တော့တယ်" if days_left <= 14 else f"✅ {days_left} ရက် ကျန်သေးတယ်")
+
+    return (
+        "🍪 YouTube Cookies Expiry စစ်ဆေးချက်\n\n"
+        f"• အခြေအနေ: {state}\n"
+        f"• အစောဆုံးကုန်မည့်ရက် ({earliest_name}): {exp_date}\n"
+        f"• အနောက်ဆုံးကုန်မည့်ရက် ({latest_name}): {max_date}\n"
+        f"• စုစုပေါင်း YT/Google Cookies: {total_yt} ခု"
+    )
+
+
 def _quality_label(info, mode: str) -> str:
     if mode == "audio":
-        return "MP3 (Max Audio)"
+        return "Original Max Audio"
     if not info.choice:
         return "Max Quality"
     fps_txt = f" {info.choice.fps}fps" if info.choice.fps >= 50 else ""
@@ -124,15 +218,33 @@ def main() -> int:
     raw_url = os.environ.get("JOB_URL", "").strip()
     mode = os.environ.get("JOB_MODE", "video").strip().lower()
 
-    if not bot_token or not chat_id_raw or not raw_url:
+    if not bot_token or not chat_id_raw:
         logger.error("Missing required inputs.")
         return 1
 
     chat_id = int(chat_id_raw)
     message_id = int(message_id_raw or 0)
-    mode = "audio" if mode in ("audio", "mp3") else "video"
     status = _StatusUpdater(bot_token, chat_id, message_id)
 
+    # Feature #78: Speedtest
+    if mode == "speedtest":
+        try:
+            run_speedtest(status)
+        except Exception as exc:  # noqa: BLE001
+            status.update(f"❌ Speedtest မအောင်မြင်ပါ: {exc}")
+        return 0
+
+    # Feature #83: Cookies Expiry Parser
+    if mode == "cookies":
+        ck_path = prepare_cookies_file()
+        try:
+            status.update(parse_cookies_expiry(ck_path))
+        finally:
+            if ck_path and ck_path.startswith(tempfile.gettempdir()):
+                Path(ck_path).unlink(missing_ok=True)
+        return 0
+
+    mode = "audio" if mode in ("audio", "mp3") else "video"
     url = normalize_url(raw_url)
     if not url:
         status.update(
