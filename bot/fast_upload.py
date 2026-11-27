@@ -1,7 +1,7 @@
 """High-speed Telegram uploader — MTProto parallel upload up to 2 GB via Telethon + cryptg.
 
-Falls back to standard Telegram Bot API HTTP upload for files <= 48 MB when
-TELEGRAM_API_ID / TELEGRAM_API_HASH are not configured.
+Falls back to Telethon's native cryptg-accelerated upload_file (up to 2 GB) or
+standard Bot API HTTP upload (<= 48 MB) if needed.
 """
 from __future__ import annotations
 
@@ -74,9 +74,12 @@ def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
     return None
 
 
-async def _parallel_upload_file(client, path: Path, workers: int = 6):
-    """Upload a file to Telegram MTProto using parallel connections for max speed."""
+async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
+    """Upload a file using parallel MTProtoSender connections on the same DC."""
     from telethon import helpers
+    from telethon.network import MTProtoSender
+    from telethon.tl.functions import InvokeWithLayerRequest
+    from telethon.tl.alltlobjects import LAYER
     from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
     from telethon.tl.types import InputFile, InputFileBig
 
@@ -91,12 +94,25 @@ async def _parallel_upload_file(client, path: Path, workers: int = 6):
 
     worker_count = min(workers, total_parts)
     senders = []
-    dc_id = client.session.dc_id
     for _ in range(worker_count):
-        sender = await client._borrow_exported_sender(dc_id)
+        sender = MTProtoSender(client.session.auth_key, loggers=client._log)
+        conn = client._connection(
+            client.session.server_address,
+            client.session.port,
+            client.session.dc_id,
+            loggers=client._log,
+            proxy=client._proxy,
+            local_addr=client._local_addr,
+        )
+        await sender.connect(conn)
+        await sender.send(
+            InvokeWithLayerRequest(LAYER, client._init_request)
+        )
         senders.append(sender)
 
-    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=worker_count * 2)
+    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(
+        maxsize=worker_count * 2
+    )
     md5_hash = hashlib.md5() if not is_big else None
 
     async def reader():
@@ -149,7 +165,7 @@ async def _parallel_upload_file(client, path: Path, workers: int = 6):
     finally:
         for sender in senders:
             try:
-                await client._return_exported_sender(sender)
+                await sender.disconnect()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -180,12 +196,17 @@ async def upload_via_mtproto(
     from telethon.sessions import MemorySession
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
-    workers = max(2, min(8, int(os.environ.get("UPLOAD_WORKERS", "6") or 6)))
+    workers = max(2, min(6, int(os.environ.get("UPLOAD_WORKERS", "4") or 4)))
     client = TelegramClient(MemorySession(), api_id, api_hash)
     await client.start(bot_token=bot_token)
     thumb: Path | None = None
     try:
-        uploaded = await _parallel_upload_file(client, path, workers=workers)
+        try:
+            uploaded = await _parallel_upload_same_dc(client, path, workers=workers)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Parallel upload fallback to native upload_file: %s", exc)
+            uploaded = await client.upload_file(str(path), part_size_kb=512)
+
         if mode == "audio":
             attrs = [
                 DocumentAttributeAudio(
