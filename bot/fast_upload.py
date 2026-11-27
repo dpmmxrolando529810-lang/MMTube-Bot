@@ -169,12 +169,17 @@ async def _parallel_upload_same_dc(
                         file_part=part_idx,
                         bytes=chunk,
                     )
-                for attempt in range(4):
+                from telethon.errors import FloodWaitError
+                for attempt in range(5):
                     try:
                         await sender.send(req)
                         break
+                    except FloodWaitError as fw:
+                        wait_s = min(120, int(getattr(fw, "seconds", 5)) + 1)
+                        logger.warning("FloodWait %ss on upload part %s", wait_s, part_idx)
+                        await asyncio.sleep(wait_s)
                     except Exception:
-                        if attempt == 3:
+                        if attempt == 4:
                             raise
                         await asyncio.sleep(1.5 * (attempt + 1))
                 state["done"] += len(chunk)
@@ -253,6 +258,18 @@ async def upload_via_mtproto(
                 str(path), part_size_kb=512, progress_callback=_fallback_cb
             )
 
+        from telethon.errors import FloodWaitError
+
+        async def _send_with_backoff(**kwargs):
+            for _ in range(4):
+                try:
+                    return await client.send_file(chat_id, **kwargs)
+                except FloodWaitError as fw:
+                    wait_s = min(120, int(getattr(fw, "seconds", 5)) + 1)
+                    logger.warning("FloodWait %ss on send_file", wait_s)
+                    await asyncio.sleep(wait_s)
+            return await client.send_file(chat_id, **kwargs)
+
         if mode == "audio":
             attrs = [
                 DocumentAttributeAudio(
@@ -261,8 +278,7 @@ async def upload_via_mtproto(
                     performer=uploader[:60] or None,
                 )
             ]
-            await client.send_file(
-                chat_id,
+            await _send_with_backoff(
                 file=uploaded,
                 caption=caption,
                 attributes=attrs,
@@ -280,8 +296,7 @@ async def upload_via_mtproto(
                     supports_streaming=True,
                 )
             ]
-            await client.send_file(
-                chat_id,
+            await _send_with_backoff(
                 file=uploaded,
                 caption=caption,
                 attributes=attrs,
