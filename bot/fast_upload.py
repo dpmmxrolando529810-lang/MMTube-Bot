@@ -1,8 +1,4 @@
-"""High-speed Telegram uploader — MTProto parallel upload up to 2 GB via Telethon + cryptg.
-
-Falls back to Telethon's native cryptg-accelerated upload_file (up to 2 GB) or
-standard Bot API HTTP upload (<= 48 MB) if needed.
-"""
+"""High-speed Telegram uploader — MTProto parallel upload up to 2 GB with Live Progress."""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +8,9 @@ import logging
 import math
 import os
 import subprocess
+import time
 from pathlib import Path
+from typing import Callable
 
 import requests
 
@@ -74,12 +72,17 @@ def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
     return None
 
 
-async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
-    """Upload a file using parallel MTProtoSender connections on the same DC."""
+async def _parallel_upload_same_dc(
+    client,
+    path: Path,
+    workers: int = 4,
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
+):
+    """Upload a file using parallel MTProtoSender connections with live speed & ETA."""
     from telethon import helpers
     from telethon.network import MTProtoSender
-    from telethon.tl.functions import InvokeWithLayerRequest
     from telethon.tl.alltlobjects import LAYER
+    from telethon.tl.functions import InvokeWithLayerRequest
     from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
     from telethon.tl.types import InputFile, InputFileBig
 
@@ -89,8 +92,30 @@ async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
     part_size = 512 * 1024  # 512 KB max MTProto chunk size
     total_parts = math.ceil(file_size / part_size)
 
+    t_start = time.monotonic()
+    state = {"done": 0, "last_emit": 0.0}
+
+    def emit(done_bytes: int, force: bool = False) -> None:
+        if not on_progress:
+            return
+        now = time.monotonic()
+        if not force and (now - state["last_emit"] < 2.5):
+            return
+        state["last_emit"] = now
+        elapsed = max(0.1, now - t_start)
+        speed = done_bytes / elapsed
+        remain = max(0, file_size - done_bytes)
+        eta = int(remain / speed) if speed > 0 else 0
+        pct = min(100.0, done_bytes * 100.0 / max(1, file_size))
+        on_progress(pct, done_bytes, file_size, speed, eta)
+
     if total_parts <= 8:
-        return await client.upload_file(str(path), part_size_kb=512)
+        def _cb(sent: int, total: int) -> None:
+            emit(sent)
+
+        res = await client.upload_file(str(path), part_size_kb=512, progress_callback=_cb)
+        emit(file_size, force=True)
+        return res
 
     worker_count = min(workers, total_parts)
     senders = []
@@ -105,9 +130,7 @@ async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
             local_addr=client._local_addr,
         )
         await sender.connect(conn)
-        await sender.send(
-            InvokeWithLayerRequest(LAYER, client._init_request)
-        )
+        await sender.send(InvokeWithLayerRequest(LAYER, client._init_request))
         senders.append(sender)
 
     queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(
@@ -154,6 +177,8 @@ async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
                         if attempt == 3:
                             raise
                         await asyncio.sleep(1.5 * (attempt + 1))
+                state["done"] += len(chunk)
+                emit(state["done"])
             finally:
                 queue.task_done()
 
@@ -162,6 +187,7 @@ async def _parallel_upload_same_dc(client, path: Path, workers: int = 4):
             asyncio.create_task(uploader(s)) for s in senders
         ]
         await asyncio.gather(*tasks)
+        emit(file_size, force=True)
     finally:
         for sender in senders:
             try:
@@ -190,6 +216,7 @@ async def upload_via_mtproto(
     uploader: str,
     duration: int,
     caption: str,
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> None:
     """Upload up to 2 GB via Telethon MTProto with parallel connections + cryptg."""
     from telethon import TelegramClient
@@ -202,10 +229,29 @@ async def upload_via_mtproto(
     thumb: Path | None = None
     try:
         try:
-            uploaded = await _parallel_upload_same_dc(client, path, workers=workers)
+            uploaded = await _parallel_upload_same_dc(
+                client, path, workers=workers, on_progress=on_progress
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Parallel upload fallback to native upload_file: %s", exc)
-            uploaded = await client.upload_file(str(path), part_size_kb=512)
+            t0 = time.monotonic()
+            last = {"t": 0.0}
+
+            def _fallback_cb(sent: int, total: int) -> None:
+                if not on_progress:
+                    return
+                now = time.monotonic()
+                if now - last["t"] < 2.5 and sent < total:
+                    return
+                last["t"] = now
+                spd = sent / max(0.1, now - t0)
+                eta = int(max(0, total - sent) / spd) if spd > 0 else 0
+                pct = min(100.0, sent * 100.0 / max(1, total))
+                on_progress(pct, sent, total, spd, eta)
+
+            uploaded = await client.upload_file(
+                str(path), part_size_kb=512, progress_callback=_fallback_cb
+            )
 
         if mode == "audio":
             attrs = [
