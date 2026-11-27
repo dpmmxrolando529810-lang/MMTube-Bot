@@ -1,4 +1,4 @@
-"""MMTube On-Demand Downloader (FormatPicker + Cookies + EJS + WARP + PO Token)."""
+"""MMTube On-Demand Downloader (FormatPicker + Cookies + EJS + WARP + Live Progress)."""
 from __future__ import annotations
 
 import base64
@@ -8,8 +8,10 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlparse
 
 logger = logging.getLogger("mmtube.downloader")
@@ -79,11 +81,9 @@ def normalize_url(raw: str | None) -> str | None:
 def prepare_cookies_file() -> str | None:
     direct = os.environ.get("MMTube_COOKIES_FILE", "").strip()
     if direct and os.path.isfile(direct):
-        logger.info("Using cookies file path (%d bytes)", os.path.getsize(direct))
         return direct
     val = os.environ.get("MMTube_COOKIES_B64", "").strip()
     if not val:
-        logger.info("No MMTube_COOKIES_B64 secret configured")
         return None
     tmp = Path(tempfile.gettempdir()) / "mmtube_cookies.txt"
     try:
@@ -92,8 +92,6 @@ def prepare_cookies_file() -> str | None:
         else:
             tmp.write_bytes(base64.b64decode(val))
         tmp.chmod(0o600)
-        lines = len(tmp.read_text(encoding="utf-8", errors="ignore").splitlines())
-        logger.info("Loaded MMTube_COOKIES_B64 (%d bytes, %d lines)", tmp.stat().st_size, lines)
         return str(tmp)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to load MMTube_COOKIES_B64: %s", exc)
@@ -120,7 +118,6 @@ def _extractor_args(
     platform = detect_platform(url)
     if platform == "YOUTUBE":
         if has_cookies:
-            # Avoid tv / tv_downgraded which trigger "The page needs to be reloaded"
             return [
                 "--remote-components", "ejs:github",
                 "--extractor-args",
@@ -333,10 +330,7 @@ class ProbeInfo:
     used_proxy: bool = False
 
 
-def probe_media(
-    url: str,
-    cookies_path: str | None = None,
-) -> ProbeInfo:
+def probe_media(url: str, cookies_path: str | None = None) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
     attempts: list[tuple[str, int, str | None, bool, int]] = []
     if platform == "TIKTOK":
@@ -375,25 +369,18 @@ def probe_media(
             + _extractor_args(url, profile, has_cookies=bool(ck))
             + [url]
         )
-        logger.info("Probe attempt [%s] (timeout=%ss)", label, t_sec)
         try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=t_sec
-            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=t_sec)
         except subprocess.TimeoutExpired:
-            msg = f"{label}: timed out after {t_sec}s"
-            logger.warning(msg)
-            errors.append(msg)
+            errors.append(f"{label}: timed out after {t_sec}s")
             continue
         if proc.returncode == 0 and proc.stdout.strip():
             info = json.loads(proc.stdout.splitlines()[0])
             used_ck = bool(ck)
             used_px = use_px
-            logger.info("Probe succeeded via [%s]", label)
             break
         err_tail = (proc.stderr or "probe failed").strip().splitlines()
         err_line = err_tail[-1][:220] if err_tail else "probe failed"
-        logger.warning("Attempt [%s] failed: %s", label, err_line)
         errors.append(f"{label}: {err_line}")
 
     if info is None:
@@ -420,16 +407,38 @@ def probe_media(
     )
 
 
+def _safe_float(val: str) -> float:
+    try:
+        cleaned = val.strip().replace("%", "")
+        if not cleaned or cleaned.upper() in ("NA", "NONE", "N/A"):
+            return 0.0
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
 def download_media(
     probe: ProbeInfo,
     mode: str,
     out_dir: Path,
     cookies_path: str | None = None,
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> Path:
+    """Download max quality media with live progress callback."""
     out_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(out_dir / "mmtube_media.%(ext)s")
     ck = cookies_path if probe.used_cookies else None
     px_args = _proxy_options(probe.url) if probe.used_proxy else []
+
+    prog_tpl = (
+        "download:PROG|"
+        "%(progress._percent_str)s|"
+        "%(progress.downloaded_bytes)s|"
+        "%(progress.total_bytes)s|"
+        "%(progress.total_bytes_estimate)s|"
+        "%(progress.speed)s|"
+        "%(progress.eta)s"
+    )
 
     cmd = (
         [
@@ -439,6 +448,8 @@ def download_media(
             "--no-update",
             "--no-part",
             "--newline",
+            "--progress",
+            "--progress-template", prog_tpl,
             "--concurrent-fragments", str(FRAGMENTS),
             "-N", str(FRAGMENTS),
             "--http-chunk-size", f"{CHUNK_MB}M",
@@ -458,7 +469,7 @@ def download_media(
         cmd += [
             "-f", f"{aid}/bestaudio/best",
             "-x",
-            "--audio-format", "mp3",
+            "--audio-format", "best",
             "--audio-quality", "0",
             "--embed-thumbnail",
             "--add-metadata",
@@ -474,9 +485,44 @@ def download_media(
         ]
 
     cmd.append(probe.url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or "Download failed").strip()[-400:])
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    tail_lines: list[str] = []
+    last_emit = 0.0
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("PROG|"):
+            if on_progress:
+                now = time.monotonic()
+                if now - last_emit >= 2.5:
+                    parts = line.split("|")
+                    if len(parts) >= 7:
+                        pct = _safe_float(parts[1])
+                        done_b = int(_safe_float(parts[2]))
+                        tot_b = int(_safe_float(parts[3]) or _safe_float(parts[4]))
+                        spd = _safe_float(parts[5])
+                        eta = int(_safe_float(parts[6]))
+                        if done_b > 0 or pct > 0:
+                            last_emit = now
+                            on_progress(pct, done_b, tot_b, spd, eta)
+        else:
+            tail_lines.append(line)
+            if len(tail_lines) > 25:
+                tail_lines.pop(0)
+
+    ret = proc.wait(timeout=3600)
+    if ret != 0:
+        err_msg = "\n".join(tail_lines[-6:]) or "Download failed"
+        raise RuntimeError(err_msg[-400:])
 
     skip_ext = (".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl")
     files = [
