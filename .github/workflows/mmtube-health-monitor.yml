@@ -1,0 +1,40 @@
+name: MMTube Health Monitor (Webhook & Cookies Alert)
+
+on:
+  schedule:
+    # Runs daily at 02:00 UTC (08:30 AM Myanmar Time)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "bot/requirements.txt"
+
+      - name: Set up Deno JS runtime
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r bot/requirements.txt
+          python -m pip install --upgrade "yt-dlp[default]"
+
+      - name: Run Webhook & Cookies health check
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+          MMTube_COOKIES_B64: ${{ secrets.MMTube_COOKIES_B64 }}
+        run: python bot/health_check.py
