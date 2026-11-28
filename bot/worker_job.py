@@ -540,7 +540,7 @@ def main() -> int:
                         Path(p_str).unlink(missing_ok=True)
             return 0
 
-        mode = "audio" if mode in ("audio", "mp3") else "video"url
+        mode = "audio" if mode in ("audio", "mp3") else "video"
         url = normalize_url(raw_url)
         if not url:
             status.update(
