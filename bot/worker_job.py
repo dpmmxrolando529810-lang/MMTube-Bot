@@ -276,6 +276,77 @@ def parse_cookies_expiry(cookies_path: str | None) -> str:
     )
 
 
+def parse_fb_cookies_expiry(cookies_path: str | None) -> str:
+    """Parse Facebook Netscape cookies.txt (c_user & xs) validity and expiry dates."""
+    if not cookies_path or not os.path.isfile(cookies_path):
+        return "ℹ️ MMTube_FB_COOKIES_B64 Secret မထည့်ရသေးပါ (Optional)။"
+
+    key_names = {"c_user", "xs", "datr", "sb"}
+    auth_required = {"c_user", "xs"}
+    now_ts = int(time.time())
+    found: list[tuple[str, int]] = []
+    present_names: set[str] = set()
+    total_fb = 0
+
+    for line in Path(cookies_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _, _, _, exp_raw, name = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+        if "facebook.com" not in domain.lower() and "fb.com" not in domain.lower():
+            continue
+        total_fb += 1
+        present_names.add(name)
+        try:
+            exp_ts = int(float(exp_raw))
+        except ValueError:
+            exp_ts = 0
+        if name in key_names and exp_ts > 0:
+            found.append((name, exp_ts))
+
+    if total_fb == 0:
+        return "❌ Facebook Cookies ဖိုင်ထဲမှာ facebook.com cookies မတွေ့ပါ (Format ပြန်စစ်ပါ)။"
+
+    missing_auth = sorted(auth_required - present_names)
+    if missing_auth:
+        return (
+            f"📘 Facebook Cookies တွေ့ရှိ ({total_fb} ခု)\n"
+            f"⚠️ Auth cookie ({', '.join(missing_auth)}) မပါသေးပါ — Facebook Login ဝင်ပြီးမှ Export ပြန်ယူပါ။"
+        )
+
+    auth_exp = [(n, ts) for n, ts in found if n in auth_required]
+    target = auth_exp if auth_exp else found
+    if not target:
+        return (
+            f"📘 Facebook Cookies စစ်ဆေးချက်\n\n"
+            f"• အခြေအနေ: ✅ c_user & xs တွေ့ရှိ (Session cookie)\n"
+            f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
+        )
+
+    target.sort(key=lambda x: x[1])
+    earliest_name, earliest_ts = target[0]
+    latest_name, latest_ts = target[-1]
+    days_left = (earliest_ts - now_ts) // 86400
+    exp_date = datetime.datetime.fromtimestamp(earliest_ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+    max_date = datetime.datetime.fromtimestamp(latest_ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+    state = (
+        "❌ သက်တမ်းကုန်နေပြီ!"
+        if days_left <= 0
+        else (f"⚠️ {days_left} ရက်ပဲ ကျန်တော့တယ်" if days_left <= 14 else f"✅ {days_left} ရက် ကျန်သေးတယ်")
+    )
+
+    return (
+        "📘 Facebook Cookies Expiry စစ်ဆေးချက်\n\n"
+        f"• အခြေအနေ: {state}\n"
+        f"• အစောဆုံးကုန်မည့်ရက် ({earliest_name}): {exp_date}\n"
+        f"• အနောက်ဆုံးကုန်မည့်ရက် ({latest_name}): {max_date}\n"
+        f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
+    )
+
+
 def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, caption: str) -> None:
     """Save Telegram file_id to Cloudflare Worker KV cache (0.5s instant resend for next users)."""
     secret = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -330,6 +401,15 @@ def run_all_in_one_diag(bot_token: str, raw_meta: str, status: _StatusUpdater) -
         if ck_path and ck_path.startswith(tempfile.gettempdir()):
             Path(ck_path).unlink(missing_ok=True)
 
+    fb_ck_path = prepare_cookies_file("FACEBOOK") if os.environ.get("MMTube_FB_COOKIES_B64", "").strip() or os.environ.get("MMTube_FB_COOKIES_FILE", "").strip() else None
+    try:
+        fb_raw = parse_fb_cookies_expiry(fb_ck_path)
+        fb_lines = [l.strip() for l in fb_raw.splitlines() if l.strip()]
+        fb_summary = " | ".join(fb_lines[1:3]) if len(fb_lines) >= 3 else fb_lines[-1]
+    finally:
+        if fb_ck_path and fb_ck_path.startswith(tempfile.gettempdir()):
+            Path(fb_ck_path).unlink(missing_ok=True)
+
     spd_line = "❌ Speedtest မအောင်မြင်ပါ"
     try:
         hdrs = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
@@ -367,7 +447,8 @@ def run_all_in_one_diag(bot_token: str, raw_meta: str, status: _StatusUpdater) -
         f"🩺 All-in-One Test ရလဒ် ({bot_user})\n\n"
         f"⚡ Ping: {ping_ms} ms\n"
         f"🌐 Webhook: {wh_line}\n"
-        f"🍪 Cookies: {ck_summary}\n"
+        f"🍪 YT Cookies: {ck_summary}\n"
+        f"📘 FB Cookies: {fb_summary}\n"
         f"🚀 Speed: {spd_line}\n"
         f"📊 GitHub: {usage_txt}",
         important=True,
@@ -444,111 +525,20 @@ def main() -> int:
 
         if mode == "cookies":
             ck_path = prepare_cookies_file("YOUTUBE")
+            has_fb_env = bool(
+                os.environ.get("MMTube_FB_COOKIES_B64", "").strip()
+                or os.environ.get("MMTube_FB_COOKIES_FILE", "").strip()
+            )
+            fb_ck_path = prepare_cookies_file("FACEBOOK") if has_fb_env else None
             try:
-                status.update(parse_cookies_expiry(ck_path), important=True)
+                yt_report = parse_cookies_expiry(ck_path)
+                fb_report = parse_fb_cookies_expiry(fb_ck_path)
+                status.update(f"{yt_report}\n\n{fb_report}", important=True)
             finally:
-                if ck_path and ck_path.startswith(tempfile.gettempdir()):
-                    Path(ck_path).unlink(missing_ok=True)
+                for p_str in (ck_path, fb_ck_path):
+                    if p_str and p_str.startswith(tempfile.gettempdir()):
+                        Path(p_str).unlink(missing_ok=True)
             return 0
 
         mode = "audio" if mode in ("audio", "mp3") else "video"
-        url = normalize_url(raw_url)
-        if not url:
-            status.update(
-                "❌ Link မမှန်ပါ။ YouTube / TikTok / Facebook link ပြန်ပို့ပေးပါ။",
-                important=True,
-            )
-            return 0
-
-        platform = detect_platform(url)
-        cookies_path = prepare_cookies_file(platform)
-        work_dir = _allocate_fast_workdir()
-        t0 = time.monotonic()
-
-        try:
-            status.update("🔍 အမြင့်ဆုံး 100% Real Quality စစ်ဆေးနေပါတယ်…")
-            info = probe_media(url, cookies_path=cookies_path, cache_dir=work_dir)
-            quality_label = _quality_label(info, mode)
-
-            wm_note = ""
-            if mode == "video" and info.choice and info.choice.watermark_only:
-                wm_note = "\n⚠️ Watermark မပါတဲ့ source မရှိလို့ ရှိတဲ့အမြင့်ဆုံးကို ယူထားပါတယ်။"
-
-            header = (
-                f"📌 {info.title}\n"
-                f"🌐 {info.platform} · 📺 {quality_label}{wm_note}"
-            )
-            status.update(f"📥 ဒေါင်းလုဒ်စတင်နေပါတယ်…\n\n{header}")
-
-            def on_dl_progress(
-                pct: float, done_b: int, tot_b: int, spd: float, eta: int
-            ) -> None:
-                bar = _progress_bar(pct)
-                size_txt = (
-                    f"{_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}"
-                    if tot_b > 0
-                    else _fmt_bytes(done_b)
-                )
-                status.update(
-                    f"📥 ဒေါင်းလုဒ်ဆွဲနေပါတယ်…\n\n"
-                    f"{header}\n\n"
-                    f"[{bar}] {pct:.1f}%\n"
-                    f"📦 {size_txt}\n"
-                    f"⚡ Download Speed: {_fmt_speed(spd)}\n"
-                    f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
-                )
-
-            media_path = download_media(
-                info,
-                mode,
-                work_dir,
-                cookies_path=cookies_path,
-                on_progress=on_dl_progress,
-            )
-            size = media_path.stat().st_size
-            dl_sec = max(1, int(time.monotonic() - t0))
-
-            has_mtproto = bool(api_id_raw and api_hash)
-            max_allowed = MAX_MTPROTO_BYTES if has_mtproto else MAX_BOT_API_BYTES
-            if size > max_allowed:
-                status.update(
-                    f"⚠️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) က "
-                    f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။",
-                    important=True,
-                )
-                return 0
-
-            status.update(
-                f"📤 Telegram ထဲ Upload စတင်နေပါတယ်… ({_fmt_bytes(size)})\n\n"
-                f"{header}"
-            )
-
-            if mode == "audio":
-                caption = f"🎵 {info.title}\n🌐 {info.platform} · 🎧 {quality_label} · {_fmt_bytes(size)}"
-            else:
-                caption = (
-                    f"🎬 {info.title}\n"
-                    f"🌐 {info.platform} · 📺 {quality_label} · {_fmt_bytes(size)}"
-                )
-
-            def on_up_progress(
-                pct: float, done_b: int, tot_b: int, spd: float, eta: int
-            ) -> None:
-                bar = _progress_bar(pct)
-                status.update(
-                    f"📤 Telegram ထဲ Upload ပို့နေပါတယ်…\n\n"
-                    f"{header}\n\n"
-                    f"[{bar}] {pct:.1f}%\n"
-                    f"📦 {_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}\n"
-                    f"⚡ Upload Speed: {_fmt_speed(spd)}\n"
-                    f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
-                )
-
-            t_up = time.monotonic()
-            file_id = None
-            if has_mtproto:
-                file_id = asyncio.run(
-                    upload_via_mtproto(
-                        bot_token=bot_token,
-                        api_id=int(api_id_raw),
-                        api_hash=api_
+        url = normalize_ur
