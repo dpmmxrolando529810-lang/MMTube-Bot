@@ -3,8 +3,8 @@ name: Build MMTube Max Worker Image (GHCR)
 on:
   workflow_dispatch:
   schedule:
-    # Weekly auto-rebuild every Sunday at 03:00 UTC to keep yt-dlp & Deno at latest 2026 version
-    - cron: "0 3 * * 0"
+    # Daily auto-rebuild at 03:00 UTC to keep nightly yt-dlp, curl-cffi, bgutil & Deno at latest 2026 build
+    - cron: "0 3 * * *"
   push:
     branches: [main]
     paths:
@@ -34,4 +34,5 @@ jobs:
         with:
           context: .
           push: true
+          no-cache: true
           tags: ghcr.io/${{ github.repository_owner }}/mmtube-worker:latest
