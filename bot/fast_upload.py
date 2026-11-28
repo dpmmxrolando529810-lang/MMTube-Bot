@@ -1,4 +1,4 @@
-"""High-speed Telegram uploader — Absolute Ceiling Pipelined MTProto (12x3) + cryptg + uvloop."""
+"""High-speed Telegram uploader — Absolute Theoretical Ceiling Pipelined MTProto (16x3) + TCP_NODELAY + mmap + cryptg + uvloop."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import math
+import mmap
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -19,16 +21,36 @@ logger = logging.getLogger("mmtube.upload")
 MAX_MTPROTO_BYTES = 2000 * 1024 * 1024  # 2 GB Telegram Bot MTProto hard ceiling
 MAX_BOT_API_BYTES = 48 * 1024 * 1024    # 48 MB safe standard Bot API fallback
 
+try:
+    import cryptg as _cryptg  # type: ignore[import-not-found]
+    HAS_CRYPTG = True
+except Exception:  # noqa: BLE001
+    _cryptg = None
+    HAS_CRYPTG = False
+
+
+def _tune_sender_socket(sender) -> None:
+    """Enable TCP_NODELAY and 4 MB SO_SNDBUF on an MTProtoSender socket for max cross-DC throughput."""
+    try:
+        conn = getattr(sender, "_connection", None)
+        writer = getattr(conn, "_writer", None) if conn else None
+        sock = writer.get_extra_info("socket") if writer else None
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def probe_video_meta(path: Path) -> tuple[int, int, int]:
-    """Return (duration_sec, width, height) using ffprobe."""
+    """Return (duration_sec, width, height) using ffprobe (respecting rotation metadata)."""
     try:
         out = subprocess.check_output(
             [
                 "ffprobe",
                 "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=width,height:format=duration",
+                "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation:format=duration",
                 "-of", "json",
                 str(path),
             ],
@@ -37,10 +59,30 @@ def probe_video_meta(path: Path) -> tuple[int, int, int]:
         )
         data = json.loads(out)
         streams = data.get("streams") or [{}]
+        stream = streams[0]
         fmt = data.get("format") or {}
-        width = int(streams[0].get("width") or 0)
-        height = int(streams[0].get("height") or 0)
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
         duration = int(float(fmt.get("duration") or 0))
+
+        rot = 0
+        tags = stream.get("tags") or {}
+        if "rotate" in tags:
+            try:
+                rot = int(float(tags["rotate"]))
+            except ValueError:
+                rot = 0
+        else:
+            for sd in stream.get("side_data_list") or []:
+                if "rotation" in sd:
+                    try:
+                        rot = int(float(sd["rotation"]))
+                        break
+                    except ValueError:
+                        pass
+        if abs(rot) % 180 == 90 and width > 0 and height > 0:
+            width, height = height, width
+
         return duration, width, height
     except Exception:  # noqa: BLE001
         return 0, 0, 0
@@ -72,14 +114,22 @@ def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
     return None
 
 
+def _prepare_video_meta_and_thumb(path: Path, fallback_duration: int) -> tuple[int, int, int, Path | None]:
+    """Run ffprobe + thumbnail extraction off the asyncio event loop (overlapped with upload)."""
+    dur, w, h = probe_video_meta(path)
+    final_dur = dur or fallback_duration
+    thumb = extract_thumbnail(path, final_dur)
+    return final_dur, w, h, thumb
+
+
 async def _parallel_upload_same_dc(
     client,
     path: Path,
-    workers: int = 12,
+    workers: int = 16,
     pipeline_depth: int = 3,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ):
-    """Upload a file at absolute MTProto ceiling using pipelined parallel MTProtoSender sockets."""
+    """Upload at absolute MTProto ceiling using 16x3 pipelined TCP_NODELAY sockets + mmap RAM reads."""
     from telethon import helpers
     from telethon.errors import FloodWaitError
     from telethon.network import MTProtoSender
@@ -119,11 +169,11 @@ async def _parallel_upload_same_dc(
         emit(file_size, force=True)
         return res
 
-    # Adaptive worker scaling: small files don't waste handshakes; large files saturate full DC pipe
+    # Adaptive worker scaling: zero wasted handshakes on small files, 16x3 (24 MB in-flight) on large files
     if file_size < 15 * 1024 * 1024:
         target_workers = min(workers, 6)
-    elif file_size < 60 * 1024 * 1024:
-        target_workers = min(workers, 10)
+    elif file_size < 100 * 1024 * 1024:
+        target_workers = min(workers, 12)
     else:
         target_workers = workers
 
@@ -141,10 +191,10 @@ async def _parallel_upload_same_dc(
             local_addr=client._local_addr,
         )
         await sender.connect(conn)
+        _tune_sender_socket(sender)
         await sender.send(InvokeWithLayerRequest(LAYER, client._init_request))
         return sender
 
-    # Connect all MTProtoSender sockets concurrently (tolerate partial failures cleanly)
     opened = await asyncio.gather(
         *[_open_sender() for _ in range(worker_count)],
         return_exceptions=True,
@@ -160,13 +210,16 @@ async def _parallel_upload_same_dc(
     md5_hash = hashlib.md5() if not is_big else None
 
     async def reader():
-        # Read sequentially with large 4 MB OS buffer (especially fast on /dev/shm RAM disk)
-        with path.open("rb", buffering=4 * 1024 * 1024) as f:
-            for part_idx in range(total_parts):
-                chunk = f.read(part_size)
-                if md5_hash is not None:
-                    md5_hash.update(chunk)
-                await queue.put((part_idx, chunk))
+        # Memory-mapped kernel page-cache read (zero intermediate userspace buffering on /dev/shm)
+        with path.open("rb") as f:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                for part_idx in range(total_parts):
+                    start = part_idx * part_size
+                    end = min(file_size, start + part_size)
+                    chunk = mm[start:end]
+                    if md5_hash is not None:
+                        md5_hash.update(chunk)
+                    await queue.put((part_idx, chunk))
         for _ in range(total_slots):
             await queue.put(None)
 
@@ -244,18 +297,26 @@ async def upload_via_mtproto(
     caption: str,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> str | None:
-    """Upload up to 2 GB via Telethon MTProto with pipelined parallel connections + cryptg + TcpAbridged."""
+    """Upload up to 2 GB via Telethon MTProto with 16x3 pipelined TCP_NODELAY sockets + overlapped thumb/ffprobe."""
     from telethon import TelegramClient
     from telethon.errors import FloodWaitError
     from telethon.network.connection import ConnectionTcpAbridged
     from telethon.sessions import MemorySession, StringSession
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
-    workers = max(2, min(20, int(os.environ.get("UPLOAD_WORKERS", "12") or 12)))
+    workers = max(2, min(20, int(os.environ.get("UPLOAD_WORKERS", "16") or 16)))
     pipeline_depth = max(1, min(4, int(os.environ.get("UPLOAD_PIPELINE", "3") or 3)))
 
     saved_session = os.environ.get("TELEGRAM_STRING_SESSION", "").strip()
     session = StringSession(saved_session) if saved_session else MemorySession()
+    logger.info(
+        "MTProto upload init: cryptg=%s, string_session=%s, workers=%dx%d",
+        HAS_CRYPTG,
+        bool(saved_session),
+        workers,
+        pipeline_depth,
+    )
+
     client = TelegramClient(
         session,
         api_id,
@@ -266,6 +327,14 @@ async def upload_via_mtproto(
     await client.start(bot_token=bot_token)
     thumb: Path | None = None
     try:
+        meta_task = (
+            asyncio.create_task(
+                asyncio.to_thread(_prepare_video_meta_and_thumb, path, duration)
+            )
+            if mode != "audio"
+            else None
+        )
+
         try:
             uploaded = await _parallel_upload_same_dc(
                 client,
@@ -321,9 +390,7 @@ async def upload_via_mtproto(
                 force_document=False,
             )
         else:
-            dur, w, h = probe_video_meta(path)
-            final_dur = dur or duration
-            thumb = extract_thumbnail(path, final_dur)
+            final_dur, w, h, thumb = await meta_task  # type: ignore[misc]
             attrs = [
                 DocumentAttributeVideo(
                     duration=max(0, final_dur),
