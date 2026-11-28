@@ -26,7 +26,10 @@ WATERMARK_POLICY = os.environ.get("MMTube_WATERMARK_POLICY", "strict").lower()
 TIKTOK_PROFILE = int(os.environ.get("MMTube_TIKTOK_PROFILE", "0") or 0)
 FRAGMENTS = max(1, int(os.environ.get("YTDLP_FRAGMENTS", "48") or 48))
 CHUNK_MB = max(1, int(os.environ.get("YTDLP_CHUNK_MB", "10") or 10))
-HDR_SUPPORTED = os.environ.get("MMTube_HDR", "1") != "0"
+_RAW_DEV_PROFILE = os.environ.get("MMTube_DEVICE_PROFILE", "").strip().lower()
+_DEV_PARTS = _RAW_DEV_PROFILE.split(":") if ":" in _RAW_DEV_PROFILE else [_RAW_DEV_PROFILE, ""]
+PREFER_CODEC = _DEV_PARTS[0] if _DEV_PARTS[0] in ("av1", "vp9", "hevc", "h264") else "vp9"
+HDR_SUPPORTED = (_DEV_PARTS[1] != "0") if _DEV_PARTS[1] in ("0", "1") else (os.environ.get("MMTube_HDR", "1") != "0")
 USE_ARIA2 = os.environ.get("MMTube_USE_ARIA2", "1") != "0"
 POT_BASE_URL = os.environ.get("MMTube_POT_BASE_URL", "").strip()
 
@@ -251,17 +254,25 @@ def _audio_codec_weight(acodec: str) -> float:
 
 
 def _video_codec_rank(vcodec: str) -> int:
-    """Prefer hardware-decoded 4K/8K codecs (VP9 > HEVC > H.264 > AV1) at equal resolution."""
+    """Dynamically rank codecs based on auto-detected phone hardware (never downgrading resolution)."""
     vc = vcodec.lower()
-    if vc.startswith(("vp9", "vp09")):
-        return 4
-    if vc.startswith(("hev1", "hvc1", "hevc", "h265", "bytevc1")):
-        return 3
-    if vc.startswith(("avc", "h264")):
-        return 2
     if vc.startswith("av01"):
-        return 1
-    return 0
+        key = "av1"
+    elif vc.startswith(("vp9", "vp09")):
+        key = "vp9"
+    elif vc.startswith(("hev1", "hvc1", "hevc", "h265", "bytevc1")):
+        key = "hevc"
+    elif vc.startswith(("avc", "h264")):
+        key = "h264"
+    else:
+        return 0
+    order_map = {
+        "av1":  {"av1": 4, "vp9": 3, "hevc": 2, "h264": 1},
+        "vp9":  {"vp9": 4, "hevc": 3, "h264": 2, "av1": 1},
+        "hevc": {"hevc": 4, "h264": 3, "vp9": 2, "av1": 1},
+        "h264": {"h264": 4, "hevc": 3, "vp9": 2, "av1": 1},
+    }
+    return order_map.get(PREFER_CODEC, order_map["vp9"]).get(key, 0)
 
 
 def _audio_sort_key(fmt: dict) -> tuple:
