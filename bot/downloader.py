@@ -1,4 +1,4 @@
-"""MMTube On-Demand Downloader — Absolute Theoretical Ceiling (YT/FB/TT) + Max Download Speed (2026)."""
+"""MMTube On-Demand Downloader — 2026 100% Real Maximum Ceiling (YT/FB/TT) + Max Download Speed."""
 from __future__ import annotations
 
 import base64
@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
+import requests
+
 logger = logging.getLogger("mmtube.downloader")
 
 YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
@@ -25,6 +27,7 @@ FB_PROXY = os.environ.get("MMTube_FB_PROXY", "").strip()
 NO_WATERMARK = os.environ.get("MMTube_NO_WATERMARK", "1") != "0"
 WATERMARK_POLICY = os.environ.get("MMTube_WATERMARK_POLICY", "strict").lower()
 TIKTOK_PROFILE = int(os.environ.get("MMTube_TIKTOK_PROFILE", "0") or 0)
+USE_TIKWM_FALLBACK = os.environ.get("MMTube_USE_TIKWM", "1") != "0"
 FRAGMENTS = max(1, int(os.environ.get("YTDLP_FRAGMENTS", "32") or 32))
 CHUNK_MB = max(1, int(os.environ.get("YTDLP_CHUNK_MB", "10") or 10))
 _RAW_DEV_PROFILE = os.environ.get("MMTube_DEVICE_PROFILE", "").strip().lower()
@@ -149,7 +152,7 @@ def _extractor_args(
         ejs_args = ["--remote-components", "ejs:github"] if remote_ejs else []
         if has_cookies:
             # Expose ALL adaptive formats: 8K/4K HDR, 1080p Premium (356/616/712/721),
-            # web_creator Premium streams, and YT Music Premium 256kbps Opus (774) / AAC (141)
+            # web_creator Premium streams, and YT Music Premium 256kbps Opus (774) / IAMF (773) / AAC (141)
             return ejs_args + [
                 "--extractor-args",
                 "youtube:player_client=default,web_safari,web_music,web_creator,mweb,web_embedded,-tv_downgraded;formats=duplicate",
@@ -170,12 +173,12 @@ def _extractor_args(
         if tiktok_profile == 2:
             return imp + [
                 "--extractor-args",
-                "tiktok:app_name=trill;app_version=34.1.2;aid=1180",
+                "tiktok:app_name=trill;app_version=37.1.4;aid=1180",
             ]
         if tiktok_profile == 3:
             return imp + [
                 "--extractor-args",
-                "tiktok:app_name=musical_ly;app_version=35.1.3;aid=1233",
+                "tiktok:app_name=musical_ly;app_version=37.1.4;aid=1233",
             ]
         return imp
     return []
@@ -374,7 +377,6 @@ def _video_sort_key(fmt: dict, duration: int, platform: str) -> tuple:
         )
 
     if PREFER_CODEC == "max":
-        # Pure maximum visual fidelity: never let a fixed codec preference beat a much higher-bitrate stream
         return (
             not_wm,
             short_side,
@@ -448,7 +450,7 @@ def choose_best_formats(
     primary = ranked[0]
     chosen_wm = _is_watermarked(primary)
 
-    # Best audio-only stream (YouTube DASH Opus 774/251, AAC 141/140, 5.1 328/380, Facebook DASH M4A/Opus)
+    # Best audio-only stream (YT DASH Opus 774/773/338/251, AAC 141/140, 5.1 258/328/380, FB DASH M4A/Opus)
     audios = [
         f for f in formats
         if (f.get("acodec") or "none") != "none"
@@ -543,8 +545,6 @@ def choose_best_formats(
         video_bitrate_kbps=v_br,
         tiktok_fallback_h264_id=tt_h264_fallback,
     )
-
-
 @dataclass
 class ProbeInfo:
     url: str
@@ -599,5 +599,484 @@ def _run_single_probe(
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=t_sec)
     except subprocess.TimeoutExpired:
-        return (label, None, "", None, bool(ck), use_px, profile, remote_ejs, impersonate, f"{label}: timed out after {t_sec}s")
-    if proc.returncode == 0 and proc.stdout.strip
+        return (
+            label, None, "", None, bool(ck), use_px, profile,
+            remote_ejs, impersonate, f"{label}: timed out after {t_sec}s",
+        )
+    if proc.returncode == 0 and proc.stdout.strip():
+        raw_json_line = proc.stdout.splitlines()[0]
+        try:
+            info = json.loads(raw_json_line)
+        except json.JSONDecodeError as exc:
+            return (
+                label, None, "", None, bool(ck), use_px, profile,
+                remote_ejs, impersonate, f"{label}: invalid JSON ({exc})",
+            )
+        duration = int(info.get("duration") or 0)
+        choice = choose_best_formats(info.get("formats") or [], duration, platform=platform)
+        return (
+            label, info, raw_json_line, choice, bool(ck), use_px,
+            profile, remote_ejs, impersonate, "",
+        )
+    err_tail = (proc.stderr or "probe failed").strip().splitlines()
+    err_line = err_tail[-1][:220] if err_tail else "probe failed"
+    return (
+        label, None, "", None, bool(ck), use_px, profile,
+        remote_ejs, impersonate, f"{label}: {err_line}",
+    )
+
+
+def _rank_probe_choice(choice: FormatChoice | None) -> tuple:
+    if choice is None:
+        return (0, 0, 0, 0, 0)
+    return (
+        0 if choice.watermark_only else 1,
+        choice.height,
+        1 if choice.is_hdr else 0,
+        choice.fps,
+        choice.video_bitrate_kbps,
+    )
+
+
+def probe_media(
+    url: str,
+    cookies_path: str | None = None,
+    cache_dir: Path | None = None,
+) -> ProbeInfo:
+    platform = detect_platform(url) or "YOUTUBE"
+    errors: list[str] = []
+    best_result: tuple[dict, str, FormatChoice | None, bool, bool, int, bool, bool] | None = None
+
+    if platform == "TIKTOK":
+        # Run TikTok profiles concurrently to minimize latency while finding 1080p No-WM
+        tt_profiles = list(dict.fromkeys([TIKTOK_PROFILE, 1, 2, 3]))
+        tasks = [
+            (f"tiktok-p{p}", p, cookies_path if p == 0 else None, bool(TT_PROXY), 35, False, True)
+            for p in tt_profiles
+        ]
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [
+                pool.submit(_run_single_probe, url, platform, *t)
+                for t in tasks
+            ]
+            for fut in as_completed(futs):
+                label, info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp, err = fut.result()
+                if info is None:
+                    if err:
+                        errors.append(err)
+                    continue
+                if best_result is None or _rank_probe_choice(choice) > _rank_probe_choice(best_result[2]):
+                    best_result = (info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp)
+    elif platform == "FACEBOOK":
+        fb_attempts = [
+            ("fb-chrome-cookies", 0, cookies_path, bool(FB_PROXY), 45, False, True),
+            ("fb-direct", 0, cookies_path, bool(FB_PROXY), 40, False, False),
+        ]
+        for t in fb_attempts:
+            label, info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp, err = _run_single_probe(
+                url, platform, *t
+            )
+            if info is not None:
+                best_result = (info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp)
+                break
+            if err:
+                errors.append(err)
+    else:
+        # YouTube: try fastest local Deno EJS first, fallback to remote EJS & WARP proxy if needed
+        yt_attempts: list[tuple[str, int, str | None, bool, int, bool, bool]] = []
+        if cookies_path:
+            yt_attempts.append(("yt-cookies", 0, cookies_path, bool(YT_PROXY), 55, False, False))
+            yt_attempts.append(("yt-cookies-ejs", 0, cookies_path, bool(YT_PROXY), 60, True, False))
+        if YT_PROXY and not cookies_path:
+            yt_attempts.append(("yt-proxy", 0, None, True, 45, False, False))
+        if not cookies_path:
+            yt_attempts.append(("yt-direct", 0, None, False, 45, False, False))
+            yt_attempts.append(("yt-direct-ejs", 0, None, False, 55, True, False))
+        for t in yt_attempts:
+            label, info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp, err = _run_single_probe(
+                url, platform, *t
+            )
+            if info is not None:
+                best_result = (info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp)
+                break
+            if err:
+                errors.append(err)
+
+    if best_result is None:
+        real_errs = [e for e in errors if "timed out" not in e]
+        summary = real_errs[0] if real_errs else (errors[0] if errors else "unknown error")
+        raise RuntimeError(f"Metadata error: {summary}")
+
+    info, raw_json_line, choice, used_ck, used_px, used_tt_profile, used_ejs, used_imp = best_result
+
+    info_json_path: str | None = None
+    if cache_dir is not None and raw_json_line:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            jp = cache_dir / "probe_info.json"
+            jp.write_text(raw_json_line, encoding="utf-8")
+            info_json_path = str(jp)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not cache probe_info.json: %s", exc)
+
+    duration = int(info.get("duration") or 0)
+    title = (info.get("title") or "MMTube Media")[:120]
+    uploader = (
+        info.get("uploader") or info.get("channel") or info.get("uploader_id") or ""
+    )[:60]
+
+    return ProbeInfo(
+        url=url,
+        title=title,
+        uploader=uploader,
+        duration=duration,
+        platform=platform,
+        choice=choice,
+        used_cookies=used_ck,
+        used_proxy=used_px,
+        used_tiktok_profile=used_tt_profile,
+        used_remote_ejs=used_ejs,
+        used_impersonate=used_imp,
+        info_json_path=info_json_path,
+    )
+
+
+def _safe_float(val: str) -> float:
+    try:
+        cleaned = val.strip().replace("%", "")
+        if not cleaned or cleaned.upper() in ("NA", "NONE", "N/A"):
+            return 0.0
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _file_has_audio(path: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "a",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                str(path),
+            ],
+            text=True,
+            timeout=20,
+        )
+        return "audio" in out.lower()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _probe_height(path: Path) -> int:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "json",
+                str(path),
+            ],
+            text=True,
+            timeout=20,
+        )
+        streams = json.loads(out).get("streams") or [{}]
+        w = int(streams[0].get("width") or 0)
+        h = int(streams[0].get("height") or 0)
+        return min(w, h) if (w > 0 and h > 0) else h
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _try_tikwm_hd_upgrade(url: str, out_dir: Path, current_height: int, current_wm: bool) -> Path | None:
+    """Optional TikWM HD (hd=1) fallback if yt-dlp only returned <1080p or watermarked TikTok."""
+    if not USE_TIKWM_FALLBACK or (not current_wm and current_height >= 1080):
+        return None
+    try:
+        resp = requests.post(
+            "https://www.tikwm.com/api/",
+            data={"url": url, "hd": "1"},
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = (resp.json() or {}).get("data") or {}
+        hd_url = data.get("hdplay") or data.get("play")
+        if not hd_url or not str(hd_url).startswith(("http://", "https://")):
+            return None
+        dest = out_dir / "mmtube_tikwm_hd.mp4"
+        with requests.get(
+            hd_url,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            stream=True,
+            timeout=(10, 120),
+        ) as r:
+            r.raise_for_status()
+            with dest.open("wb") as fh:
+                for chunk in r.iter_content(chunk_size=512 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+        if dest.is_file() and dest.stat().st_size > 10_000:
+            new_h = _probe_height(dest)
+            if (current_wm and new_h > 0) or new_h > current_height:
+                logger.info("TikWM HD upgrade succeeded: %dp -> %dp", current_height, new_h)
+                return dest
+        dest.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("TikWM HD fallback skipped: %s", exc)
+    return None
+
+
+def _run_ytdlp_download(
+    cmd: list[str],
+    out_dir: Path,
+    stem: str = "mmtube_media",
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
+) -> Path:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    tail_lines: list[str] = []
+    last_emit = 0.0
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("PROG|"):
+            if on_progress:
+                now = time.monotonic()
+                if now - last_emit >= 2.0:
+                    parts = line.split("|")
+                    if len(parts) >= 7:
+                        pct = _safe_float(parts[1])
+                        done_b = int(_safe_float(parts[2]))
+                        tot_b = int(_safe_float(parts[3]) or _safe_float(parts[4]))
+                        spd = _safe_float(parts[5])
+                        eta = int(_safe_float(parts[6]))
+                        if done_b > 0 or pct > 0:
+                            last_emit = now
+                            on_progress(pct, done_b, tot_b, spd, eta)
+        else:
+            tail_lines.append(line)
+            if len(tail_lines) > 25:
+                tail_lines.pop(0)
+
+    ret = proc.wait(timeout=3600)
+    if ret != 0:
+        err_msg = "\n".join(tail_lines[-6:]) or "Download failed"
+        raise RuntimeError(err_msg[-400:])
+
+    skip_ext = (".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl", ".json")
+    files = [
+        p for p in out_dir.glob(f"{stem}.*")
+        if p.is_file() and p.suffix.lower() not in skip_ext
+    ]
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)
+    if not files:
+        raise RuntimeError("No output file produced.")
+    if files[0].stat().st_size == 0:
+        raise RuntimeError("Downloaded file is empty.")
+    return files[0]
+
+
+def _build_download_cmd(
+    probe: ProbeInfo,
+    mode: str,
+    out_template: str,
+    cookies_path: str | None,
+    use_info_json: bool = True,
+    override_fmt: str | None = None,
+) -> list[str]:
+    ck = cookies_path if probe.used_cookies else None
+    px_args = _proxy_options(probe.url) if probe.used_proxy else []
+
+    prog_tpl = (
+        "download:PROG|"
+        "%(progress._percent_str)s|"
+        "%(progress.downloaded_bytes)s|"
+        "%(progress.total_bytes)s|"
+        "%(progress.total_bytes_estimate)s|"
+        "%(progress.speed)s|"
+        "%(progress.eta)s"
+    )
+
+    cmd = [
+        YTDLP_BIN,
+        "--no-playlist",
+        "--no-warnings",
+        "--no-update",
+        "--no-part",
+        "--newline",
+        "--progress",
+        "--progress-template", prog_tpl,
+        "--concurrent-fragments", str(FRAGMENTS),
+        "--http-chunk-size", f"{CHUNK_MB}M",
+        "--buffer-size", "1M",
+        "--socket-timeout", "25",
+        "--fragment-retries", "30",
+        "--retries", "10",
+    ]
+
+    # Use aria2c 16-connection acceleration ONLY for non-fragmented direct HTTP streams
+    # (safe against GHSA-vx4q-3cr2-7cg2 manifest bug & saturates TikTok/FB/HTTP bandwidth)
+    is_frag = probe.choice.is_fragmented if probe.choice else True
+    if USE_ARIA2 and not is_frag and not px_args and shutil.which("aria2c"):
+        cmd += [
+            "--downloader", "aria2c",
+            "--downloader-args",
+            "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M --file-allocation=none --max-connection-per-server=16 --disable-ipv6=true --max-tries=5 --retry-wait=1",
+        ]
+
+    cmd += (
+        px_args
+        + _cookie_options(ck)
+        + _extractor_args(
+            probe.url,
+            tiktok_profile=probe.used_tiktok_profile,
+            has_cookies=bool(ck),
+            remote_ejs=probe.used_remote_ejs,
+            impersonate=probe.used_impersonate,
+        )
+        + ["-o", out_template]
+    )
+
+    if mode == "audio":
+        aspec = override_fmt or (probe.choice.audio_spec if probe.choice else "bestaudio/best")
+        ac_low = (probe.choice.acodec if probe.choice else "").lower()
+        # Remux WebM Opus losslessly into Ogg .opus so thumbnail + metadata embed cleanly in Telegram
+        target_audio_fmt = "opus" if "opus" in ac_low else "best"
+        cmd += [
+            "-f", aspec,
+            "-x",
+            "--audio-format", target_audio_fmt,
+            "--audio-quality", "0",
+            "--embed-thumbnail",
+            "--convert-thumbnails", "jpg",
+            "--add-metadata",
+        ]
+    else:
+        fmt = override_fmt or (probe.choice.format_spec if probe.choice else "bestvideo+bestaudio/best")
+        vc_low = (probe.choice.vcodec if probe.choice else "").lower()
+        ac_low = (probe.choice.acodec if probe.choice else "").lower()
+        # Lossless container: MKV for VP9/AV1 + HDR (preserves 10-bit PQ/HLG + Opus) or vorbis/flac, MP4+faststart otherwise
+        need_mkv = bool(
+            (probe.choice and probe.choice.is_hdr and vc_low.startswith(("vp9", "vp09", "av01")))
+            or any(k in ac_low for k in ("vorbis", "flac"))
+        )
+        container = "mkv" if need_mkv else "mp4"
+        cmd += [
+            "-f", fmt,
+            "-S", _dynamic_sort_spec(),
+            "--merge-output-format", container,
+        ]
+        if container == "mp4":
+            cmd += ["--postprocessor-args", "Merger:-movflags +faststart"]
+
+    if use_info_json and probe.info_json_path and os.path.isfile(probe.info_json_path):
+        cmd += ["--load-info-json", probe.info_json_path]
+    else:
+        cmd.append(probe.url)
+    return cmd
+
+
+def _lossless_mux_video_audio(video_path: Path, audio_src_path: Path, out_path: Path) -> Path:
+    """Losslessly combine max-res video stream + clean original audio stream (zero re-encode)."""
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", str(video_path),
+            "-i", str(audio_src_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(out_path),
+        ],
+        capture_output=True,
+        timeout=180,
+        check=True,
+    )
+    return out_path
+
+
+def download_media(
+    probe: ProbeInfo,
+    mode: str,
+    out_dir: Path,
+    cookies_path: str | None = None,
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
+) -> Path:
+    """Download 100% real max quality media with zero re-extraction & lossless TikTok audio/HD repair."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_template = str(out_dir / "mmtube_media.%(ext)s")
+
+    # Optional TikWM Original HD upgrade if TikTok yt-dlp probe only found <1080p or watermarked
+    if mode == "video" and probe.platform == "TIKTOK" and probe.choice:
+        tikwm_file = _try_tikwm_hd_upgrade(
+            probe.url, out_dir, probe.choice.height, probe.choice.watermark_only
+        )
+        if tikwm_file is not None and _file_has_audio(tikwm_file):
+            return tikwm_file
+
+    use_cached_json = bool(probe.info_json_path and os.path.isfile(probe.info_json_path))
+    cmd = _build_download_cmd(
+        probe, mode, out_template, cookies_path, use_info_json=use_cached_json
+    )
+    try:
+        result = _run_ytdlp_download(cmd, out_dir, on_progress=on_progress)
+    except Exception:
+        if not use_cached_json:
+            raise
+        for p in out_dir.glob("mmtube_media.*"):
+            p.unlink(missing_ok=True)
+        cmd_live = _build_download_cmd(
+            probe, mode, out_template, cookies_path, use_info_json=False
+        )
+        result = _run_ytdlp_download(cmd_live, out_dir, on_progress=on_progress)
+
+    # 2026 TikTok bytevc1 (HEVC) silent-video repair (#16950):
+    # Keep the 100% max-res bytevc1 video AND losslessly mux clean H.264 audio into it!
+    if (
+        mode == "video"
+        and probe.platform == "TIKTOK"
+        and probe.choice
+        and probe.choice.tiktok_fallback_h264_id
+        and not _file_has_audio(result)
+    ):
+        logger.warning(
+            "TikTok bytevc1 has no audio; muxing lossless audio from %s",
+            probe.choice.tiktok_fallback_h264_id,
+        )
+        audio_tpl = str(out_dir / "mmtube_tt_audio.%(ext)s")
+        cmd_aud = _build_download_cmd(
+            probe,
+            "video",
+            audio_tpl,
+            cookies_path,
+            use_info_json=use_cached_json,
+            override_fmt=probe.choice.tiktok_fallback_h264_id,
+        )
+        aud_src = _run_ytdlp_download(cmd_aud, out_dir, stem="mmtube_tt_audio")
+        muxed = out_dir / "mmtube_media_muxed.mp4"
+        try:
+            _lossless_mux_video_audio(result, aud_src, muxed)
+            if muxed.is_file() and muxed.stat().st_size > 0 and _file_has_audio(muxed):
+                result.unlink(missing_ok=True)
+                aud_src.unlink(missing_ok=True)
+                return muxed
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lossless mux failed (%s); returning clean H.264 file", exc)
+        result.unlink(missing_ok=True)
+        return aud_src
+
+    return result
