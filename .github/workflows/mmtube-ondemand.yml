@@ -50,7 +50,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Absolute 100% Real Maximum download & pipelined 2 GB upload
+      - name: Run Absolute 100% Real Maximum download & wzgram 2 GB upload
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -59,6 +59,9 @@ jobs:
           MMTube_COOKIES_B64: ${{ secrets.MMTube_COOKIES_B64 }}
           MMTube_FB_COOKIES_B64: ${{ secrets.MMTube_FB_COOKIES_B64 }}
           MMTube_TT_COOKIES_B64: ${{ secrets.MMTube_TT_COOKIES_B64 }}
+          MMTube_YT_PROXY: ${{ secrets.MMTube_YT_PROXY }}
+          MMTube_FB_PROXY: ${{ secrets.MMTube_FB_PROXY }}
+          MMTube_TT_PROXY: ${{ secrets.MMTube_TT_PROXY }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           JOB_CHAT_ID: ${{ inputs.chat_id }}
           JOB_MESSAGE_ID: ${{ inputs.message_id }}
@@ -67,11 +70,13 @@ jobs:
           MMTube_DEVICE_PROFILE: ${{ inputs.device_profile }}
           YTDLP_FRAGMENTS: "32"
           YTDLP_CHUNK_MB: "10"
+          UPLOAD_ENGINE: "auto"
           UPLOAD_WORKERS: "16"
           UPLOAD_PIPELINE: "3"
           MMTube_HDR: "1"
           MMTube_NO_WATERMARK: "1"
           MMTube_WATERMARK_POLICY: "strict"
           MMTube_USE_ARIA2: "1"
+          MMTube_USE_TIKWM: "1"
           MMTube_POT_BASE_URL: "http://bgutil:4416"
         run: python bot/worker_job.py
