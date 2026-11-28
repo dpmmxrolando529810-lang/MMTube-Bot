@@ -369,7 +369,7 @@ def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, capt
         requests.post(
             cache_url,
             headers={"X-Cache-Secret": secret},
-            json={"url": url, "mode": mode, "file_id": file_id, "caption": caption, "device_profile": os.environ.get("MMTube_DEVICE_PROFILE", "vp9:1")},
+            json={"url": url, "mode": mode, "file_id": file_id, "caption": caption, "device_profile": os.environ.get("MMTube_DEVICE_PROFILE", "max:1")},
             timeout=10,
         )
     except Exception as exc:  # noqa: BLE001
@@ -497,6 +497,42 @@ def _quality_label(info, mode: str) -> str:
     return f"{info.choice.height}p{fps_txt}{hdr_txt}{codec_part}"
 
 
+def _split_lossless_parts(path: Path, max_bytes: int, duration: int) -> list[Path]:
+    """Losslessly split >2 GB 8K/4K60 HDR files into <=1.90 GB segments (zero re-encode)."""
+    import math
+    import subprocess
+
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return [path]
+    safe_target = int(max_bytes * 0.94)
+    n_parts = max(2, math.ceil(size / safe_target))
+    seg_sec = max(30, int(duration / n_parts)) if duration > 0 else 600
+    ext = path.suffix or ".mp4"
+    out_pat = str(path.parent / f"mmtube_part_%02d{ext}")
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", str(path),
+            "-c", "copy",
+            "-map", "0",
+            "-f", "segment",
+            "-segment_time", str(seg_sec),
+            "-reset_timestamps", "1",
+            out_pat,
+        ],
+        capture_output=True,
+        timeout=300,
+        check=True,
+    )
+    parts = sorted(path.parent.glob(f"mmtube_part_*{ext}"))
+    valid = [p for p in parts if p.is_file() and p.stat().st_size > 0 and p.stat().st_size <= max_bytes]
+    if valid:
+        path.unlink(missing_ok=True)
+        return valid
+    return [path]
+
+
 def main() -> int:
     bot_token = os.environ.get("BOT_TOKEN", "").strip()
     api_id_raw = os.environ.get("TELEGRAM_API_ID", "").strip()
@@ -605,71 +641,87 @@ def main() -> int:
 
             has_mtproto = bool(api_id_raw and api_hash)
             max_allowed = MAX_MTPROTO_BYTES if has_mtproto else MAX_BOT_API_BYTES
+            upload_parts = [media_path]
             if size > max_allowed:
                 status.update(
-                    f"⚠️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) က "
-                    f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။",
-                    important=True,
+                    f"✂️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) > 2 GB ဖြစ်၍ Lossless အပိုင်းခွဲနေပါတယ်…\n\n{header}"
                 )
-                return 0
+                try:
+                    upload_parts = _split_lossless_parts(media_path, max_allowed, info.duration)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Lossless split failed: %s", exc)
+                if any(p.stat().st_size > max_allowed for p in upload_parts):
+                    status.update(
+                        f"⚠️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) က "
+                        f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။",
+                        important=True,
+                    )
+                    return 0
 
-            status.update(
-                f"📤 Telegram ထဲ Upload စတင်နေပါတယ်… ({_fmt_bytes(size)})\n\n"
-                f"{header}"
-            )
-
-            if mode == "audio":
-                caption = f"🎵 {info.title}\n🌐 {info.platform} · 🎧 {quality_label} · {_fmt_bytes(size)}"
-            else:
-                caption = (
-                    f"🎬 {info.title}\n"
-                    f"🌐 {info.platform} · 📺 {quality_label} · {_fmt_bytes(size)}"
-                )
-
-            def on_up_progress(
-                pct: float, done_b: int, tot_b: int, spd: float, eta: int
-            ) -> None:
-                bar = _progress_bar(pct)
-                status.update(
-                    f"📤 Telegram ထဲ Upload ပို့နေပါတယ်…\n\n"
-                    f"{header}\n\n"
-                    f"[{bar}] {pct:.1f}%\n"
-                    f"📦 {_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}\n"
-                    f"⚡ Upload Speed: {_fmt_speed(spd)}\n"
-                    f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
-                )
-
+            total_parts_n = len(upload_parts)
             t_up = time.monotonic()
             file_id = None
-            if has_mtproto:
-                file_id = asyncio.run(
-                    upload_via_mtproto(
+            caption = ""
+            for idx, part_path in enumerate(upload_parts, start=1):
+                p_size = part_path.stat().st_size
+                part_tag = f" [Part {idx}/{total_parts_n}]" if total_parts_n > 1 else ""
+                status.update(
+                    f"📤 Telegram ထဲ Upload စတင်နေပါတယ်…{part_tag} ({_fmt_bytes(p_size)})\n\n"
+                    f"{header}"
+                )
+                if mode == "audio":
+                    caption = f"🎵 {info.title}{part_tag}\n🌐 {info.platform} · 🎧 {quality_label} · {_fmt_bytes(p_size)}"
+                else:
+                    caption = (
+                        f"🎬 {info.title}{part_tag}\n"
+                        f"🌐 {info.platform} · 📺 {quality_label} · {_fmt_bytes(p_size)}"
+                    )
+
+                def on_up_progress(
+                    pct: float, done_b: int, tot_b: int, spd: float, eta: int, _pt: str = part_tag
+                ) -> None:
+                    bar = _progress_bar(pct)
+                    status.update(
+                        f"📤 Telegram ထဲ Upload ပို့နေပါတယ်…{_pt}\n\n"
+                        f"{header}\n\n"
+                        f"[{bar}] {pct:.1f}%\n"
+                        f"📦 {_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}\n"
+                        f"⚡ Upload Speed: {_fmt_speed(spd)}\n"
+                        f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
+                    )
+
+                if has_mtproto:
+                    part_fid = asyncio.run(
+                        upload_via_mtproto(
+                            bot_token=bot_token,
+                            api_id=int(api_id_raw),
+                            api_hash=api_hash,
+                            chat_id=chat_id,
+                            path=part_path,
+                            mode=mode,
+                            title=info.title,
+                            uploader=info.uploader,
+                            duration=info.duration if total_parts_n == 1 else 0,
+                            caption=caption,
+                            on_progress=on_up_progress,
+                        )
+                    )
+                else:
+                    part_fid = upload_via_bot_api(
                         bot_token=bot_token,
-                        api_id=int(api_id_raw),
-                        api_hash=api_hash,
                         chat_id=chat_id,
-                        path=media_path,
+                        path=part_path,
                         mode=mode,
                         title=info.title,
                         uploader=info.uploader,
-                        duration=info.duration,
                         caption=caption,
-                        on_progress=on_up_progress,
                     )
-                )
-            else:
-                file_id = upload_via_bot_api(
-                    bot_token=bot_token,
-                    chat_id=chat_id,
-                    path=media_path,
-                    mode=mode,
-                    title=info.title,
-                    uploader=info.uploader,
-                    caption=caption,
-                )
+                if total_parts_n == 1:
+                    file_id = part_fid
 
             up_sec = max(1, int(time.monotonic() - t_up))
-            save_to_cache(bot_token, url, mode, file_id, caption)
+            if total_parts_n == 1:
+                save_to_cache(bot_token, url, mode, file_id, caption)
             avg_dl = size / max(1, dl_sec)
             avg_up = size / max(1, up_sec)
             status.update(
