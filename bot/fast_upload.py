@@ -1,4 +1,4 @@
-"""High-speed Telegram uploader — MTProto parallel upload up to 2 GB with Live Progress."""
+"""High-speed Telegram uploader — Absolute Ceiling Pipelined MTProto (12x3) + cryptg + uvloop."""
 from __future__ import annotations
 
 import asyncio
@@ -16,8 +16,8 @@ import requests
 
 logger = logging.getLogger("mmtube.upload")
 
-MAX_MTPROTO_BYTES = 2000 * 1024 * 1024  # 2 GB
-MAX_BOT_API_BYTES = 48 * 1024 * 1024    # 48 MB safe cloud cap
+MAX_MTPROTO_BYTES = 2000 * 1024 * 1024  # 2 GB Telegram Bot MTProto hard ceiling
+MAX_BOT_API_BYTES = 48 * 1024 * 1024    # 48 MB safe standard Bot API fallback
 
 
 def probe_video_meta(path: Path) -> tuple[int, int, int]:
@@ -75,11 +75,13 @@ def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
 async def _parallel_upload_same_dc(
     client,
     path: Path,
-    workers: int = 4,
+    workers: int = 12,
+    pipeline_depth: int = 3,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ):
-    """Upload a file using parallel MTProtoSender connections with live speed & ETA."""
+    """Upload a file at absolute MTProto ceiling using pipelined parallel MTProtoSender sockets."""
     from telethon import helpers
+    from telethon.errors import FloodWaitError
     from telethon.network import MTProtoSender
     from telethon.tl.alltlobjects import LAYER
     from telethon.tl.functions import InvokeWithLayerRequest
@@ -89,7 +91,7 @@ async def _parallel_upload_same_dc(
     file_size = path.stat().st_size
     file_id = helpers.generate_random_long()
     is_big = file_size > 10 * 1024 * 1024
-    part_size = 512 * 1024  # 512 KB max MTProto chunk size
+    part_size = 512 * 1024  # 512 KB true MTProto maximum chunk size
     total_parts = math.ceil(file_size / part_size)
 
     t_start = time.monotonic()
@@ -99,17 +101,17 @@ async def _parallel_upload_same_dc(
         if not on_progress:
             return
         now = time.monotonic()
-        if not force and (now - state["last_emit"] < 2.5):
+        if not force and (now - state["last_emit"] < 2.0):
             return
         state["last_emit"] = now
-        elapsed = max(0.1, now - t_start)
+        elapsed = max(0.05, now - t_start)
         speed = done_bytes / elapsed
         remain = max(0, file_size - done_bytes)
         eta = int(remain / speed) if speed > 0 else 0
         pct = min(100.0, done_bytes * 100.0 / max(1, file_size))
         on_progress(pct, done_bytes, file_size, speed, eta)
 
-    if total_parts <= 8:
+    if total_parts <= 2:
         def _cb(sent: int, total: int) -> None:
             emit(sent)
 
@@ -117,9 +119,18 @@ async def _parallel_upload_same_dc(
         emit(file_size, force=True)
         return res
 
-    worker_count = min(workers, total_parts)
-    senders = []
-    for _ in range(worker_count):
+    # Adaptive worker scaling: small files don't waste handshakes; large files saturate full DC pipe
+    if file_size < 15 * 1024 * 1024:
+        target_workers = min(workers, 6)
+    elif file_size < 60 * 1024 * 1024:
+        target_workers = min(workers, 10)
+    else:
+        target_workers = workers
+
+    worker_count = min(target_workers, total_parts)
+    pipe_depth = max(1, min(4, pipeline_depth))
+
+    async def _open_sender():
         sender = MTProtoSender(client.session.auth_key, loggers=client._log)
         conn = client._connection(
             client.session.server_address,
@@ -131,24 +142,35 @@ async def _parallel_upload_same_dc(
         )
         await sender.connect(conn)
         await sender.send(InvokeWithLayerRequest(LAYER, client._init_request))
-        senders.append(sender)
+        return sender
 
+    # Connect all MTProtoSender sockets concurrently (tolerate partial failures cleanly)
+    opened = await asyncio.gather(
+        *[_open_sender() for _ in range(worker_count)],
+        return_exceptions=True,
+    )
+    senders = [s for s in opened if not isinstance(s, Exception)]
+    if not senders:
+        raise RuntimeError(f"Failed to open parallel MTProto senders: {opened[0]}")
+
+    total_slots = len(senders) * pipe_depth
     queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(
-        maxsize=worker_count * 2
+        maxsize=total_slots * 2
     )
     md5_hash = hashlib.md5() if not is_big else None
 
     async def reader():
-        with path.open("rb") as f:
+        # Read sequentially with large 4 MB OS buffer (especially fast on /dev/shm RAM disk)
+        with path.open("rb", buffering=4 * 1024 * 1024) as f:
             for part_idx in range(total_parts):
                 chunk = f.read(part_size)
                 if md5_hash is not None:
                     md5_hash.update(chunk)
                 await queue.put((part_idx, chunk))
-        for _ in range(worker_count):
+        for _ in range(total_slots):
             await queue.put(None)
 
-    async def uploader(sender):
+    async def uploader_slot(sender):
         while True:
             item = await queue.get()
             if item is None:
@@ -169,8 +191,7 @@ async def _parallel_upload_same_dc(
                         file_part=part_idx,
                         bytes=chunk,
                     )
-                from telethon.errors import FloodWaitError
-                for attempt in range(5):
+                for attempt in range(6):
                     try:
                         await sender.send(req)
                         break
@@ -179,26 +200,26 @@ async def _parallel_upload_same_dc(
                         logger.warning("FloodWait %ss on upload part %s", wait_s, part_idx)
                         await asyncio.sleep(wait_s)
                     except Exception:
-                        if attempt == 4:
+                        if attempt == 5:
                             raise
-                        await asyncio.sleep(1.5 * (attempt + 1))
+                        await asyncio.sleep(1.0 * (attempt + 1))
                 state["done"] += len(chunk)
                 emit(state["done"])
             finally:
                 queue.task_done()
 
     try:
-        tasks = [asyncio.create_task(reader())] + [
-            asyncio.create_task(uploader(s)) for s in senders
-        ]
+        tasks = [asyncio.create_task(reader())]
+        for s in senders:
+            for _ in range(pipe_depth):
+                tasks.append(asyncio.create_task(uploader_slot(s)))
         await asyncio.gather(*tasks)
         emit(file_size, force=True)
     finally:
-        for sender in senders:
-            try:
-                await sender.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+        await asyncio.gather(
+            *[sender.disconnect() for sender in senders],
+            return_exceptions=True,
+        )
 
     if is_big:
         return InputFileBig(id=file_id, parts=total_parts, name=path.name)
@@ -223,19 +244,35 @@ async def upload_via_mtproto(
     caption: str,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> str | None:
-    """Upload up to 2 GB via Telethon MTProto with parallel connections + cryptg."""
+    """Upload up to 2 GB via Telethon MTProto with pipelined parallel connections + cryptg + TcpAbridged."""
     from telethon import TelegramClient
-    from telethon.sessions import MemorySession
+    from telethon.errors import FloodWaitError
+    from telethon.network.connection import ConnectionTcpAbridged
+    from telethon.sessions import MemorySession, StringSession
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
-    workers = max(2, min(6, int(os.environ.get("UPLOAD_WORKERS", "4") or 4)))
-    client = TelegramClient(MemorySession(), api_id, api_hash)
+    workers = max(2, min(20, int(os.environ.get("UPLOAD_WORKERS", "12") or 12)))
+    pipeline_depth = max(1, min(4, int(os.environ.get("UPLOAD_PIPELINE", "3") or 3)))
+
+    saved_session = os.environ.get("TELEGRAM_STRING_SESSION", "").strip()
+    session = StringSession(saved_session) if saved_session else MemorySession()
+    client = TelegramClient(
+        session,
+        api_id,
+        api_hash,
+        connection=ConnectionTcpAbridged,
+        flood_sleep_threshold=60,
+    )
     await client.start(bot_token=bot_token)
     thumb: Path | None = None
     try:
         try:
             uploaded = await _parallel_upload_same_dc(
-                client, path, workers=workers, on_progress=on_progress
+                client,
+                path,
+                workers=workers,
+                pipeline_depth=pipeline_depth,
+                on_progress=on_progress,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Parallel upload fallback to native upload_file: %s", exc)
@@ -246,10 +283,10 @@ async def upload_via_mtproto(
                 if not on_progress:
                     return
                 now = time.monotonic()
-                if now - last["t"] < 2.5 and sent < total:
+                if now - last["t"] < 2.0 and sent < total:
                     return
                 last["t"] = now
-                spd = sent / max(0.1, now - t0)
+                spd = sent / max(0.05, now - t0)
                 eta = int(max(0, total - sent) / spd) if spd > 0 else 0
                 pct = min(100.0, sent * 100.0 / max(1, total))
                 on_progress(pct, sent, total, spd, eta)
@@ -257,8 +294,6 @@ async def upload_via_mtproto(
             uploaded = await client.upload_file(
                 str(path), part_size_kb=512, progress_callback=_fallback_cb
             )
-
-        from telethon.errors import FloodWaitError
 
         async def _send_with_backoff(**kwargs):
             for _ in range(4):
