@@ -541,4 +541,158 @@ def main() -> int:
             return 0
 
         mode = "audio" if mode in ("audio", "mp3") else "video"
-        url = normalize_ur
+                url = normalize_url(raw_url)
+        if not url:
+            status.update(
+                "❌ Link မမှန်ပါ။ YouTube / TikTok / Facebook link ပြန်ပို့ပေးပါ။",
+                important=True,
+            )
+            return 0
+
+        platform = detect_platform(url)
+        cookies_path = prepare_cookies_file(platform)
+        work_dir = _allocate_fast_workdir()
+        t0 = time.monotonic()
+
+        try:
+            status.update("🔍 အမြင့်ဆုံး 100% Real Quality စစ်ဆေးနေပါတယ်…")
+            info = probe_media(url, cookies_path=cookies_path, cache_dir=work_dir)
+            quality_label = _quality_label(info, mode)
+
+            wm_note = ""
+            if mode == "video" and info.choice and info.choice.watermark_only:
+                wm_note = "\n⚠️ Watermark မပါတဲ့ source မရှိလို့ ရှိတဲ့အမြင့်ဆုံးကို ယူထားပါတယ်။"
+
+            header = (
+                f"📌 {info.title}\n"
+                f"🌐 {info.platform} · 📺 {quality_label}{wm_note}"
+            )
+            status.update(f"📥 ဒေါင်းလုဒ်စတင်နေပါတယ်…\n\n{header}")
+
+            def on_dl_progress(
+                pct: float, done_b: int, tot_b: int, spd: float, eta: int
+            ) -> None:
+                bar = _progress_bar(pct)
+                size_txt = (
+                    f"{_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}"
+                    if tot_b > 0
+                    else _fmt_bytes(done_b)
+                )
+                status.update(
+                    f"📥 ဒေါင်းလုဒ်ဆွဲနေပါတယ်…\n\n"
+                    f"{header}\n\n"
+                    f"[{bar}] {pct:.1f}%\n"
+                    f"📦 {size_txt}\n"
+                    f"⚡ Download Speed: {_fmt_speed(spd)}\n"
+                    f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
+                )
+
+            media_path = download_media(
+                info,
+                mode,
+                work_dir,
+                cookies_path=cookies_path,
+                on_progress=on_dl_progress,
+            )
+            size = media_path.stat().st_size
+            dl_sec = max(1, int(time.monotonic() - t0))
+
+            has_mtproto = bool(api_id_raw and api_hash)
+            max_allowed = MAX_MTPROTO_BYTES if has_mtproto else MAX_BOT_API_BYTES
+            if size > max_allowed:
+                status.update(
+                    f"⚠️ ဖိုင်အရွယ်အစား ({_fmt_bytes(size)}) က "
+                    f"{_fmt_bytes(max_allowed)} ကန့်သတ်ချက်ထက် ကျော်နေပါတယ်။",
+                    important=True,
+                )
+                return 0
+
+            status.update(
+                f"📤 Telegram ထဲ Upload စတင်နေပါတယ်… ({_fmt_bytes(size)})\n\n"
+                f"{header}"
+            )
+
+            if mode == "audio":
+                caption = f"🎵 {info.title}\n🌐 {info.platform} · 🎧 {quality_label} · {_fmt_bytes(size)}"
+            else:
+                caption = (
+                    f"🎬 {info.title}\n"
+                    f"🌐 {info.platform} · 📺 {quality_label} · {_fmt_bytes(size)}"
+                )
+
+            def on_up_progress(
+                pct: float, done_b: int, tot_b: int, spd: float, eta: int
+            ) -> None:
+                bar = _progress_bar(pct)
+                status.update(
+                    f"📤 Telegram ထဲ Upload ပို့နေပါတယ်…\n\n"
+                    f"{header}\n\n"
+                    f"[{bar}] {pct:.1f}%\n"
+                    f"📦 {_fmt_bytes(done_b)} / {_fmt_bytes(tot_b)}\n"
+                    f"⚡ Upload Speed: {_fmt_speed(spd)}\n"
+                    f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
+                )
+
+            t_up = time.monotonic()
+            file_id = None
+            if has_mtproto:
+                file_id = asyncio.run(
+                    upload_via_mtproto(
+                        bot_token=bot_token,
+                        api_id=int(api_id_raw),
+                        api_hash=api_hash,
+                        chat_id=chat_id,
+                        path=media_path,
+                        mode=mode,
+                        title=info.title,
+                        uploader=info.uploader,
+                        duration=info.duration,
+                        caption=caption,
+                        on_progress=on_up_progress,
+                    )
+                )
+            else:
+                file_id = upload_via_bot_api(
+                    bot_token=bot_token,
+                    chat_id=chat_id,
+                    path=media_path,
+                    mode=mode,
+                    title=info.title,
+                    uploader=info.uploader,
+                    caption=caption,
+                )
+
+            up_sec = max(1, int(time.monotonic() - t_up))
+            save_to_cache(bot_token, url, mode, file_id, caption)
+            avg_dl = size / max(1, dl_sec)
+            avg_up = size / max(1, up_sec)
+            status.update(
+                f"✅ ပြီးပါပြီ ({_fmt_bytes(size)})\n"
+                f"📺 {quality_label} · 🌐 {info.platform}\n"
+                f"⬇️ Download: {_fmt_eta(dl_sec)} ({_fmt_speed(avg_dl)})\n"
+                f"⬆️ Upload: {_fmt_eta(up_sec)} ({_fmt_speed(avg_up)})",
+                important=True,
+            )
+            return 0
+
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Job failed")
+            lines = str(exc).strip().splitlines()
+            err_short = lines[-1][:220] if lines else "Unknown error"
+            hint = ""
+            low = err_short.lower()
+            if "sign in to confirm" in low or "bot" in low:
+                hint = "\n\n💡 YouTube bot-check မိနေပါတယ်။ GitHub Secrets ထဲမှာ MMTube_COOKIES_B64 ထည့်ပေးပါ။"
+            status.update(f"❌ မအောင်မြင်ပါ:\n{err_short}{hint}", important=True)
+            return 0
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if cookies_path and cookies_path.startswith(tempfile.gettempdir()):
+                Path(cookies_path).unlink(missing_ok=True)
+    finally:
+        status.flush()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
