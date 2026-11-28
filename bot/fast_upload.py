@@ -208,8 +208,6 @@ async def _upload_via_wzgram(
         if thumb:
             thumb.unlink(missing_ok=True)
         await app.stop()
-
-
 async def _parallel_upload_same_dc(
     client,
     path: Path,
