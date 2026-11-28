@@ -138,6 +138,14 @@ class _StatusUpdater:
                         time.sleep(min(30, retry_after + 1))
                         continue
                     return
+                if resp.status_code != 200:
+                    logger.error("Telegram %s HTTP %s: %s", endpoint, resp.status_code, resp.text[:250])
+                    if endpoint == "editMessageText" and important:
+                        self._session.post(
+                            f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
+                            json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True},
+                            timeout=15,
+                        )
                 return
             except Exception as exc:  # noqa: BLE001
                 logger.warning("%s failed: %s", endpoint, exc)
@@ -321,7 +329,7 @@ def parse_fb_cookies_expiry(cookies_path: str | None) -> str:
     target = auth_exp if auth_exp else found
     if not target:
         return (
-            f"📘 Facebook Cookies စစ်ဆေးချက်\n\n"
+            f"📘 Facebook target စစ်ဆေးချက်\n\n"
             f"• အခြေအနေ: ✅ c_user & xs တွေ့ရှိ (Session cookie)\n"
             f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
         )
@@ -345,8 +353,6 @@ def parse_fb_cookies_expiry(cookies_path: str | None) -> str:
         f"• အနောက်ဆုံးကုန်မည့်ရက် ({latest_name}): {max_date}\n"
         f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
     )
-
-
 def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, caption: str) -> None:
     """Save Telegram file_id to Cloudflare Worker KV cache (0.5s instant resend for next users)."""
     secret = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -695,4 +701,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
