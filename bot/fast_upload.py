@@ -1,4 +1,4 @@
-"""High-speed Telegram uploader — 2026 #1 wzgram (WarpCrypto Rust, 20.4 MB/s) + Telethon 16x3 Fallback."""
+"""High-speed Telegram uploader — 2026 #1 wzgram (WarpCrypto Rust, 20.3 MB/s) + Telethon 16x3 Fallback."""
 from __future__ import annotations
 
 import asyncio
@@ -122,7 +122,7 @@ def extract_thumbnail(video_path: Path, duration: int) -> Path | None:
 
 
 def _prepare_video_meta_and_thumb(path: Path, fallback_duration: int) -> tuple[int, int, int, Path | None]:
-    """Run ffprobe + thumbnail extraction off the asyncio event loop (overlapped with upload)."""
+    """Run ffprobe + thumbnail extraction off the asyncio event loop (overlapped with connection startup)."""
     dur, w, h = probe_video_meta(path)
     final_dur = dur or fallback_duration
     thumb = extract_thumbnail(path, final_dur)
@@ -143,11 +143,13 @@ async def _upload_via_wzgram(
     workers: int,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> str | None:
-    """2026 #1 Telegram MTProto engine: wzgram + WarpCrypto (Rust, up to 20.4 MB/s on GitHub Runners)."""
+    """2026 #1 Telegram MTProto engine: wzgram + WarpCrypto (Rust) with overlapped startup + optional session reuse."""
     from wzgram import Client  # type: ignore[import-not-found]
 
-    logger.info("MTProto upload via wzgram (WarpCrypto Rust): workers=%d", workers)
-    app = Client(
+    wz_session = os.environ.get("WZGRAM_SESSION_STRING", "").strip()
+    logger.info("MTProto upload via wzgram (WarpCrypto Rust): workers=%d, session_reuse=%s", workers, bool(wz_session))
+
+    client_kwargs = dict(
         name="mmtube_wz_uploader",
         api_id=api_id,
         api_hash=api_hash,
@@ -156,6 +158,10 @@ async def _upload_via_wzgram(
         no_updates=True,
         max_concurrent_transmissions=workers,
     )
+    if wz_session:
+        client_kwargs["session_string"] = wz_session
+
+    app = Client(**client_kwargs)
 
     t0 = time.monotonic()
     last = {"t": 0.0}
@@ -173,7 +179,16 @@ async def _upload_via_wzgram(
         on_progress(pct, current, total, spd, eta)
 
     thumb: Path | None = None
-    await app.start()
+    if mode != "audio":
+        # Overlap DC connection/auth with ffprobe + thumbnail extraction
+        _, (final_dur, w, h, thumb) = await asyncio.gather(
+            app.start(),
+            asyncio.to_thread(_prepare_video_meta_and_thumb, path, duration),
+        )
+    else:
+        await app.start()
+        final_dur, w, h = duration, 0, 0
+
     try:
         if mode == "audio":
             sent_msg = await app.send_audio(
@@ -188,9 +203,6 @@ async def _upload_via_wzgram(
             media = getattr(sent_msg, "audio", None) or getattr(sent_msg, "document", None)
             return getattr(media, "file_id", None) if media else None
 
-        final_dur, w, h, thumb = await asyncio.to_thread(
-            _prepare_video_meta_and_thumb, path, duration
-        )
         sent_msg = await app.send_video(
             chat_id=chat_id,
             video=str(path),
@@ -208,6 +220,7 @@ async def _upload_via_wzgram(
         if thumb:
             thumb.unlink(missing_ok=True)
         await app.stop()
+
 async def _parallel_upload_same_dc(
     client,
     path: Path,
@@ -280,18 +293,13 @@ async def _parallel_upload_same_dc(
         await sender.send(InvokeWithLayerRequest(LAYER, client._init_request))
         return sender
 
-    opened = await asyncio.gather(
-        *[_open_sender() for _ in range(worker_count)],
-        return_exceptions=True,
-    )
+    opened = await asyncio.gather(*[_open_sender() for _ in range(worker_count)], return_exceptions=True)
     senders = [s for s in opened if not isinstance(s, Exception)]
     if not senders:
         raise RuntimeError(f"Failed to open parallel MTProto senders: {opened[0]}")
 
     total_slots = len(senders) * pipe_depth
-    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(
-        maxsize=total_slots * 2
-    )
+    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=total_slots * 2)
     md5_hash = hashlib.md5() if not is_big else None
 
     async def reader():
@@ -317,17 +325,10 @@ async def _parallel_upload_same_dc(
             try:
                 if is_big:
                     req = SaveBigFilePartRequest(
-                        file_id=file_id,
-                        file_part=part_idx,
-                        file_total_parts=total_parts,
-                        bytes=chunk,
+                        file_id=file_id, file_part=part_idx, file_total_parts=total_parts, bytes=chunk,
                     )
                 else:
-                    req = SaveFilePartRequest(
-                        file_id=file_id,
-                        file_part=part_idx,
-                        bytes=chunk,
-                    )
+                    req = SaveFilePartRequest(file_id=file_id, file_part=part_idx, bytes=chunk)
                 for attempt in range(6):
                     try:
                         await sender.send(req)
@@ -353,18 +354,12 @@ async def _parallel_upload_same_dc(
         await asyncio.gather(*tasks)
         emit(file_size, force=True)
     finally:
-        await asyncio.gather(
-            *[sender.disconnect() for sender in senders],
-            return_exceptions=True,
-        )
+        await asyncio.gather(*[sender.disconnect() for sender in senders], return_exceptions=True)
 
     if is_big:
         return InputFileBig(id=file_id, parts=total_parts, name=path.name)
     return InputFile(
-        id=file_id,
-        parts=total_parts,
-        name=path.name,
-        md5_checksum=md5_hash.hexdigest() if md5_hash else "",
+        id=file_id, parts=total_parts, name=path.name, md5_checksum=md5_hash.hexdigest() if md5_hash else "",
     )
 
 
@@ -389,18 +384,9 @@ async def upload_via_mtproto(
     if engine in ("auto", "wzgram") and HAS_WZGRAM:
         try:
             return await _upload_via_wzgram(
-                bot_token=bot_token,
-                api_id=api_id,
-                api_hash=api_hash,
-                chat_id=chat_id,
-                path=path,
-                mode=mode,
-                title=title,
-                uploader=uploader,
-                duration=duration,
-                caption=caption,
-                workers=workers,
-                on_progress=on_progress,
+                bot_token=bot_token, api_id=api_id, api_hash=api_hash, chat_id=chat_id,
+                path=path, mode=mode, title=title, uploader=uploader, duration=duration,
+                caption=caption, workers=workers, on_progress=on_progress,
             )
         except Exception as exc:  # noqa: BLE001
             if engine == "wzgram":
@@ -417,37 +403,21 @@ async def upload_via_mtproto(
     session = StringSession(saved_session) if saved_session else MemorySession()
     logger.info(
         "MTProto upload init (Telethon): cryptg=%s, string_session=%s, workers=%dx%d",
-        HAS_CRYPTG,
-        bool(saved_session),
-        workers,
-        pipeline_depth,
+        HAS_CRYPTG, bool(saved_session), workers, pipeline_depth,
     )
 
-    client = TelegramClient(
-        session,
-        api_id,
-        api_hash,
-        connection=ConnectionTcpAbridged,
-        flood_sleep_threshold=60,
-    )
+    client = TelegramClient(session, api_id, api_hash, connection=ConnectionTcpAbridged, flood_sleep_threshold=60)
     await client.start(bot_token=bot_token)
     thumb: Path | None = None
     try:
         meta_task = (
-            asyncio.create_task(
-                asyncio.to_thread(_prepare_video_meta_and_thumb, path, duration)
-            )
-            if mode != "audio"
-            else None
+            asyncio.create_task(asyncio.to_thread(_prepare_video_meta_and_thumb, path, duration))
+            if mode != "audio" else None
         )
 
         try:
             uploaded = await _parallel_upload_same_dc(
-                client,
-                path,
-                workers=workers,
-                pipeline_depth=pipeline_depth,
-                on_progress=on_progress,
+                client, path, workers=workers, pipeline_depth=pipeline_depth, on_progress=on_progress,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Parallel upload fallback to native upload_file: %s", exc)
@@ -466,9 +436,7 @@ async def upload_via_mtproto(
                 pct = min(100.0, sent * 100.0 / max(1, total))
                 on_progress(pct, sent, total, spd, eta)
 
-            uploaded = await client.upload_file(
-                str(path), part_size_kb=512, progress_callback=_fallback_cb
-            )
+            uploaded = await client.upload_file(str(path), part_size_kb=512, progress_callback=_fallback_cb)
 
         async def _send_with_backoff(**kwargs):
             for _ in range(4):
@@ -480,38 +448,15 @@ async def upload_via_mtproto(
                     await asyncio.sleep(wait_s)
             return await client.send_file(chat_id, **kwargs)
 
-        sent_msg = None
         if mode == "audio":
-            attrs = [
-                DocumentAttributeAudio(
-                    duration=max(0, duration),
-                    title=title[:60],
-                    performer=uploader[:60] or None,
-                )
-            ]
-            sent_msg = await _send_with_backoff(
-                file=uploaded,
-                caption=caption,
-                attributes=attrs,
-                force_document=False,
-            )
+            attrs = [DocumentAttributeAudio(duration=max(0, duration), title=title[:60], performer=uploader[:60] or None)]
+            sent_msg = await _send_with_backoff(file=uploaded, caption=caption, attributes=attrs, force_document=False)
         else:
             final_dur, w, h, thumb = await meta_task  # type: ignore[misc]
-            attrs = [
-                DocumentAttributeVideo(
-                    duration=max(0, final_dur),
-                    w=w or 1920,
-                    h=h or 1080,
-                    supports_streaming=True,
-                )
-            ]
+            attrs = [DocumentAttributeVideo(duration=max(0, final_dur), w=w or 1920, h=h or 1080, supports_streaming=True)]
             sent_msg = await _send_with_backoff(
-                file=uploaded,
-                caption=caption,
-                attributes=attrs,
-                thumb=str(thumb) if thumb else None,
-                supports_streaming=True,
-                force_document=False,
+                file=uploaded, caption=caption, attributes=attrs,
+                thumb=str(thumb) if thumb else None, supports_streaming=True, force_document=False,
             )
         try:
             from telethon.utils import pack_bot_file_id
