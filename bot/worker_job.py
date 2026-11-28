@@ -329,7 +329,7 @@ def parse_fb_cookies_expiry(cookies_path: str | None) -> str:
     target = auth_exp if auth_exp else found
     if not target:
         return (
-            f"📘 Facebook target စစ်ဆေးချက်\n\n"
+            f"📘 Facebook Cookies စစ်ဆေးချက်\n\n"
             f"• အခြေအနေ: ✅ c_user & xs တွေ့ရှိ (Session cookie)\n"
             f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
         )
@@ -369,7 +369,7 @@ def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, capt
         requests.post(
             cache_url,
             headers={"X-Cache-Secret": secret},
-            json={"url": url, "mode": mode, "file_id": file_id, "caption": caption},
+            json={"url": url, "mode": mode, "file_id": file_id, "caption": caption, "device_profile": os.environ.get("MMTube_DEVICE_PROFILE", "vp9:1")},
             timeout=10,
         )
     except Exception as exc:  # noqa: BLE001
