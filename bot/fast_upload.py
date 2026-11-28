@@ -1,4 +1,4 @@
-"""High-speed Telegram uploader — Absolute Theoretical Ceiling Pipelined MTProto (16x3) + TCP_NODELAY + mmap + cryptg + uvloop."""
+"""High-speed Telegram uploader — 2026 #1 wzgram (WarpCrypto Rust, 20.4 MB/s) + Telethon 16x3 Fallback."""
 from __future__ import annotations
 
 import asyncio
@@ -20,6 +20,13 @@ logger = logging.getLogger("mmtube.upload")
 
 MAX_MTPROTO_BYTES = 2000 * 1024 * 1024  # 2 GB Telegram Bot MTProto hard ceiling
 MAX_BOT_API_BYTES = 48 * 1024 * 1024    # 48 MB safe standard Bot API fallback
+
+try:
+    import wzgram as _wzgram  # type: ignore[import-not-found]
+    HAS_WZGRAM = True
+except Exception:  # noqa: BLE001
+    _wzgram = None
+    HAS_WZGRAM = False
 
 try:
     import cryptg as _cryptg  # type: ignore[import-not-found]
@@ -122,6 +129,87 @@ def _prepare_video_meta_and_thumb(path: Path, fallback_duration: int) -> tuple[i
     return final_dur, w, h, thumb
 
 
+async def _upload_via_wzgram(
+    bot_token: str,
+    api_id: int,
+    api_hash: str,
+    chat_id: int,
+    path: Path,
+    mode: str,
+    title: str,
+    uploader: str,
+    duration: int,
+    caption: str,
+    workers: int,
+    on_progress: Callable[[float, int, int, float, int], None] | None = None,
+) -> str | None:
+    """2026 #1 Telegram MTProto engine: wzgram + WarpCrypto (Rust, up to 20.4 MB/s on GitHub Runners)."""
+    from wzgram import Client  # type: ignore[import-not-found]
+
+    logger.info("MTProto upload via wzgram (WarpCrypto Rust): workers=%d", workers)
+    app = Client(
+        name="mmtube_wz_uploader",
+        api_id=api_id,
+        api_hash=api_hash,
+        bot_token=bot_token,
+        in_memory=True,
+        no_updates=True,
+        max_concurrent_transmissions=workers,
+    )
+
+    t0 = time.monotonic()
+    last = {"t": 0.0}
+
+    def _progress_cb(current: int, total: int) -> None:
+        if not on_progress:
+            return
+        now = time.monotonic()
+        if now - last["t"] < 2.0 and current < total:
+            return
+        last["t"] = now
+        spd = current / max(0.05, now - t0)
+        eta = int(max(0, total - current) / spd) if spd > 0 else 0
+        pct = min(100.0, current * 100.0 / max(1, total))
+        on_progress(pct, current, total, spd, eta)
+
+    thumb: Path | None = None
+    await app.start()
+    try:
+        if mode == "audio":
+            sent_msg = await app.send_audio(
+                chat_id=chat_id,
+                audio=str(path),
+                caption=caption,
+                duration=max(0, duration),
+                title=title[:60],
+                performer=uploader[:60] or None,
+                progress=_progress_cb,
+            )
+            media = getattr(sent_msg, "audio", None) or getattr(sent_msg, "document", None)
+            return getattr(media, "file_id", None) if media else None
+
+        final_dur, w, h, thumb = await asyncio.to_thread(
+            _prepare_video_meta_and_thumb, path, duration
+        )
+        sent_msg = await app.send_video(
+            chat_id=chat_id,
+            video=str(path),
+            caption=caption,
+            duration=max(0, final_dur),
+            width=w or 1920,
+            height=h or 1080,
+            thumb=str(thumb) if thumb else None,
+            supports_streaming=True,
+            progress=_progress_cb,
+        )
+        media = getattr(sent_msg, "video", None) or getattr(sent_msg, "document", None)
+        return getattr(media, "file_id", None) if media else None
+    finally:
+        if thumb:
+            thumb.unlink(missing_ok=True)
+        await app.stop()
+
+
 async def _parallel_upload_same_dc(
     client,
     path: Path,
@@ -129,7 +217,7 @@ async def _parallel_upload_same_dc(
     pipeline_depth: int = 3,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ):
-    """Upload at absolute MTProto ceiling using 16x3 pipelined TCP_NODELAY sockets + mmap RAM reads."""
+    """Fallback MTProto uploader using 16x3 pipelined TCP_NODELAY sockets + mmap RAM reads."""
     from telethon import helpers
     from telethon.errors import FloodWaitError
     from telethon.network import MTProtoSender
@@ -169,7 +257,6 @@ async def _parallel_upload_same_dc(
         emit(file_size, force=True)
         return res
 
-    # Adaptive worker scaling: zero wasted handshakes on small files, 16x3 (24 MB in-flight) on large files
     if file_size < 15 * 1024 * 1024:
         target_workers = min(workers, 6)
     elif file_size < 100 * 1024 * 1024:
@@ -210,7 +297,6 @@ async def _parallel_upload_same_dc(
     md5_hash = hashlib.md5() if not is_big else None
 
     async def reader():
-        # Memory-mapped kernel page-cache read (zero intermediate userspace buffering on /dev/shm)
         with path.open("rb") as f:
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 for part_idx in range(total_parts):
@@ -297,20 +383,42 @@ async def upload_via_mtproto(
     caption: str,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> str | None:
-    """Upload up to 2 GB via Telethon MTProto with 16x3 pipelined TCP_NODELAY sockets + overlapped thumb/ffprobe."""
+    """Upload up to 2 GB via wzgram (WarpCrypto Rust) primary, with Telethon 16x3 pipelined fallback."""
+    workers = max(2, min(20, int(os.environ.get("UPLOAD_WORKERS", "16") or 16)))
+    pipeline_depth = max(1, min(4, int(os.environ.get("UPLOAD_PIPELINE", "3") or 3)))
+    engine = os.environ.get("UPLOAD_ENGINE", "auto").strip().lower()
+
+    if engine in ("auto", "wzgram") and HAS_WZGRAM:
+        try:
+            return await _upload_via_wzgram(
+                bot_token=bot_token,
+                api_id=api_id,
+                api_hash=api_hash,
+                chat_id=chat_id,
+                path=path,
+                mode=mode,
+                title=title,
+                uploader=uploader,
+                duration=duration,
+                caption=caption,
+                workers=workers,
+                on_progress=on_progress,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if engine == "wzgram":
+                raise
+            logger.warning("wzgram upload failed (%s); falling back to Telethon 16x3", exc)
+
     from telethon import TelegramClient
     from telethon.errors import FloodWaitError
     from telethon.network.connection import ConnectionTcpAbridged
     from telethon.sessions import MemorySession, StringSession
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
-    workers = max(2, min(20, int(os.environ.get("UPLOAD_WORKERS", "16") or 16)))
-    pipeline_depth = max(1, min(4, int(os.environ.get("UPLOAD_PIPELINE", "3") or 3)))
-
     saved_session = os.environ.get("TELEGRAM_STRING_SESSION", "").strip()
     session = StringSession(saved_session) if saved_session else MemorySession()
     logger.info(
-        "MTProto upload init: cryptg=%s, string_session=%s, workers=%dx%d",
+        "MTProto upload init (Telethon): cryptg=%s, string_session=%s, workers=%dx%d",
         HAS_CRYPTG,
         bool(saved_session),
         workers,
