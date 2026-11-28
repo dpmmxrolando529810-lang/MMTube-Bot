@@ -22,9 +22,9 @@ on:
         default: "video"
         type: string
       device_profile:
-        description: "Auto-detected hardware profile (e.g. vp9:1, av1:1, hevc:1)"
+        description: "Hardware/Quality profile (max:1 for absolute ceiling, or vp9:1 / av1:1 / hevc:1)"
         required: false
-        default: "vp9:1"
+        default: "max:1"
         type: string
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Absolute Ceiling download & pipelined 2 GB upload
+      - name: Run Absolute 100% Real Maximum download & pipelined 2 GB upload
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -58,15 +58,16 @@ jobs:
           TELEGRAM_STRING_SESSION: ${{ secrets.TELEGRAM_STRING_SESSION }}
           MMTube_COOKIES_B64: ${{ secrets.MMTube_COOKIES_B64 }}
           MMTube_FB_COOKIES_B64: ${{ secrets.MMTube_FB_COOKIES_B64 }}
+          MMTube_TT_COOKIES_B64: ${{ secrets.MMTube_TT_COOKIES_B64 }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           JOB_CHAT_ID: ${{ inputs.chat_id }}
           JOB_MESSAGE_ID: ${{ inputs.message_id }}
           JOB_URL: ${{ inputs.url }}
           JOB_MODE: ${{ inputs.mode }}
           MMTube_DEVICE_PROFILE: ${{ inputs.device_profile }}
-          YTDLP_FRAGMENTS: "48"
+          YTDLP_FRAGMENTS: "32"
           YTDLP_CHUNK_MB: "10"
-          UPLOAD_WORKERS: "12"
+          UPLOAD_WORKERS: "16"
           UPLOAD_PIPELINE: "3"
           MMTube_HDR: "1"
           MMTube_NO_WATERMARK: "1"
