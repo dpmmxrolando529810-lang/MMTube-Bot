@@ -21,6 +21,11 @@ on:
         required: true
         default: "video"
         type: string
+      device_profile:
+        description: "Auto-detected hardware profile (e.g. vp9:1, av1:1, hevc:1)"
+        required: false
+        default: "vp9:1"
+        type: string
 
 permissions:
   contents: read
@@ -58,6 +63,7 @@ jobs:
           JOB_MESSAGE_ID: ${{ inputs.message_id }}
           JOB_URL: ${{ inputs.url }}
           JOB_MODE: ${{ inputs.mode }}
+          MMTube_DEVICE_PROFILE: ${{ inputs.device_profile }}
           YTDLP_FRAGMENTS: "48"
           YTDLP_CHUNK_MB: "10"
           UPLOAD_WORKERS: "12"
