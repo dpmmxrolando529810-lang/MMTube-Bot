@@ -68,15 +68,16 @@ jobs:
           JOB_URL: ${{ inputs.url }}
           JOB_MODE: ${{ inputs.mode }}
           MMTube_DEVICE_PROFILE: ${{ inputs.device_profile }}
-          YTDLP_FRAGMENTS: "32"
+          YTDLP_FRAGMENTS: "48"
           YTDLP_CHUNK_MB: "10"
           UPLOAD_ENGINE: "auto"
-          UPLOAD_WORKERS: "16"
+          UPLOAD_WORKERS: "20"
           UPLOAD_PIPELINE: "3"
           MMTube_HDR: "1"
           MMTube_NO_WATERMARK: "1"
           MMTube_WATERMARK_POLICY: "strict"
           MMTube_USE_ARIA2: "1"
           MMTube_USE_TIKWM: "1"
+          MMTube_PARALLEL_STREAMS: "1"
           MMTube_POT_BASE_URL: "http://bgutil:4416"
         run: python bot/worker_job.py
