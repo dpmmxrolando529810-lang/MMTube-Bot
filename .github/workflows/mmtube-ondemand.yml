@@ -1,4 +1,4 @@
-name: MMTube On-Demand Download Worker
+name: MMTube On-Demand Download Worker (Zero-Install GHCR)
 
 on:
   workflow_dispatch:
@@ -22,85 +22,49 @@ on:
         default: "video"
         type: string
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   download-and-upload:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/mmtube-worker:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --shm-size=4g
+    services:
+      bgutil:
+        image: brainicism/bgutil-ytdlp-pot-provider
+        ports:
+          - 4416:4416
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: "bot/requirements.txt"
-
-      - name: Set up Deno JS runtime
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
-
-      - name: Install FFmpeg
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
-          fi
-
-      - name: Start Cloudflare WARP Proxy (Zero-Cookie YouTube)
-        continue-on-error: true
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
-            | sudo gpg --yes --dearmor \
-            -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          CODENAME=$(lsb_release -cs)
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${CODENAME} main" \
-            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp
-          sudo systemctl enable --now warp-svc || true
-          sleep 2
-          warp-cli --accept-tos registration new || true
-          warp-cli --accept-tos mode proxy
-          warp-cli --accept-tos connect
-          for i in $(seq 1 10); do
-            if curl -fsS -x socks5h://127.0.0.1:40000 \
-              https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
-              echo "MMTube_YT_PROXY=socks5h://127.0.0.1:40000" >> "$GITHUB_ENV"
-              echo "WARP proxy ready"
-              exit 0
-            fi
-            sleep 1
-          done
-
-      - name: Start PO Token server (bgutil)
-        continue-on-error: true
-        run: |
-          docker run --name bgutil-provider -d --init \
-            -p 127.0.0.1:4416:4416 \
-            brainicism/bgutil-ytdlp-pot-provider
-          sleep 3
-
-      - name: Install Python dependencies, yt-dlp & POT plugin
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r bot/requirements.txt
-          python -m pip install --upgrade "yt-dlp[default]" bgutil-ytdlp-pot-provider
-
-      - name: Run download & 2 GB parallel upload
+      - name: Run Absolute Ceiling download & pipelined 2 GB upload
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_STRING_SESSION: ${{ secrets.TELEGRAM_STRING_SESSION }}
           MMTube_COOKIES_B64: ${{ secrets.MMTube_COOKIES_B64 }}
+          MMTube_FB_COOKIES_B64: ${{ secrets.MMTube_FB_COOKIES_B64 }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           JOB_CHAT_ID: ${{ inputs.chat_id }}
           JOB_MESSAGE_ID: ${{ inputs.message_id }}
           JOB_URL: ${{ inputs.url }}
           JOB_MODE: ${{ inputs.mode }}
-          YTDLP_FRAGMENTS: "24"
-          YTDLP_CHUNK_MB: "4"
-          UPLOAD_WORKERS: "4"
+          YTDLP_FRAGMENTS: "48"
+          YTDLP_CHUNK_MB: "10"
+          UPLOAD_WORKERS: "12"
+          UPLOAD_PIPELINE: "3"
+          MMTube_HDR: "1"
+          MMTube_NO_WATERMARK: "1"
+          MMTube_WATERMARK_POLICY: "strict"
+          MMTube_USE_ARIA2: "1"
+          MMTube_POT_BASE_URL: "http://bgutil:4416"
         run: python bot/worker_job.py
