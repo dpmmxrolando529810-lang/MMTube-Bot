@@ -251,14 +251,15 @@ def _audio_codec_weight(acodec: str) -> float:
 
 
 def _video_codec_rank(vcodec: str) -> int:
+    """Prefer hardware-decoded 4K/8K codecs (VP9 > HEVC > H.264 > AV1) at equal resolution."""
     vc = vcodec.lower()
-    if vc.startswith("av01"):
-        return 4
     if vc.startswith(("vp9", "vp09")):
-        return 3
+        return 4
     if vc.startswith(("hev1", "hvc1", "hevc", "h265", "bytevc1")):
-        return 2
+        return 3
     if vc.startswith(("avc", "h264")):
+        return 2
+    if vc.startswith("av01"):
         return 1
     return 0
 
@@ -483,8 +484,6 @@ class ProbeInfo:
     used_proxy: bool = False
     used_tiktok_profile: int = 0
     info_json_path: str | None = None
-
-
 def probe_media(
     url: str,
     cookies_path: str | None = None,
@@ -595,7 +594,7 @@ def probe_media(
         url=url,
         title=title,
         uploader=uploader,
-         duration=duration,
+        duration=duration,
         platform=platform,
         choice=choice,
         used_cookies=used_ck,
@@ -773,7 +772,7 @@ def _build_download_cmd(
         container = "mkv" if need_mkv else "mp4"
         cmd += [
             "-f", fmt,
-            "-S", "res,fps,hdr,vcodec:av01:vp9.2:vp9:h265:h264,acodec:opus:aac",
+            "-S", "res,fps,hdr,vcodec:vp9.2:vp9:h265:h264:av01,acodec:opus:aac",
             "--merge-output-format", container,
         ]
         if container == "mp4":
@@ -869,4 +868,3 @@ def download_media(
         return aud_src
 
     return result
-
