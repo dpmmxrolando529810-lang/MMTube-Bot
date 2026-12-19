@@ -108,7 +108,7 @@ def check_youtube_cookies() -> tuple[bool, str]:
         "--cookies", cookies_path,
         "--remote-components", "ejs:github",
         "--extractor-args",
-        "youtube:player_client=default,web_safari,web_embedded,-tv,-tv_downgraded",
+        "youtube:player_client=default,tv_samsung,ios_producer,web_safari,-tv_downgraded",
         TEST_YT_URL,
     ]
     try:
