@@ -1,4 +1,4 @@
-"""MMTube On-Demand Downloader — 2026.11 Absolute 100% Ceiling (YT/FB/TT) + Parallel V+A Max Speed."""
+"""MMTube On-Demand Downloader — 2026.12 Absolute 100% Ceiling (YT/FB/TT) + Parallel V+A Max Speed."""
 from __future__ import annotations
 
 import base64
@@ -127,10 +127,10 @@ def _extractor_args(
         ejs_args = ["--remote-components", "ejs:github"] if remote_ejs else []
         pot_flag = ";fetch_pot=always" if POT_BASE_URL else ""
         if has_cookies:
-            # 2026.11: tv_samsung + web_safari + web_music + web_creator + mweb (deprioritize web_embedded 403s)
-            clients = "default,tv_samsung,web_safari,web_music,web_creator,mweb,-web_embedded,-tv_downgraded"
+            # 2026.12: default + tv_samsung + ios_producer + web_safari + web_music + web_creator + mweb
+            clients = "default,tv_samsung,ios_producer,web_safari,web_music,web_creator,mweb,-tv_downgraded"
         else:
-            clients = "default,tv_samsung,web_safari,mweb,web,-web_embedded"
+            clients = "default,tv_samsung,ios_producer,web_safari,mweb"
         return ejs_args + ["--extractor-args", f"youtube:player_client={clients};formats=duplicate{pot_flag}"] + pot_args
     if platform == "FACEBOOK":
         base = ["--add-header", "Accept-Language:en-US,en;q=0.9"]
