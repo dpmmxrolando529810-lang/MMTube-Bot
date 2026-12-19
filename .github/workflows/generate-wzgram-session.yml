@@ -1,0 +1,65 @@
+name: Generate WZGRAM Session String (Private DM)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  gen-session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/mmtube-worker:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Generate and DM WZGRAM_SESSION_STRING privately
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+        run: |
+          python - <<'EOF'
+          import asyncio, html, os, requests
+          from wzgram import Client
+
+          async def main():
+              bot_token = os.environ["BOT_TOKEN"].strip()
+              api_id = int(os.environ["TELEGRAM_API_ID"].strip())
+              api_hash = os.environ["TELEGRAM_API_HASH"].strip()
+              owner_id = os.environ["OWNER_CHAT_ID"].strip()
+
+              app = Client(
+                  name="mmtube_wz_gen",
+                  api_id=api_id,
+                  api_hash=api_hash,
+                  bot_token=bot_token,
+                  in_memory=True,
+                  no_updates=True,
+              )
+              await app.start()
+              try:
+                  session = await app.export_session_string()
+              finally:
+                  await app.stop()
+
+              msg = (
+                  "<b>WZGRAM_SESSION_STRING</b> (Tap to copy):\n\n"
+                  f"<code>{html.escape(session)}</code>\n\n"
+                  "GitHub Secrets ထဲမှာ WZGRAM_SESSION_STRING နာမည်နဲ့ ထည့်ပြီးရင် ဒီ Message ကို ဖျက်လိုက်ပါ။"
+              )
+              r = requests.post(
+                  f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                  json={"chat_id": owner_id, "text": msg, "parse_mode": "HTML"},
+                  timeout=20,
+              )
+              r.raise_for_status()
+              print(f"Done! Session sent privately to OWNER_CHAT_ID (length={len(session)}).")
+
+          asyncio.run(main())
+          EOF
