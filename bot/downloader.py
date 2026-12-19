@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -15,7 +17,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -23,8 +25,16 @@ logger = logging.getLogger("mmtube.downloader")
 
 YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
 YT_PROXY = os.environ.get("MMTube_YT_PROXY", "").strip()
+WARP_PROXY = os.environ.get("MMTube_WARP_PROXY", "").strip()
 TT_PROXY = os.environ.get("MMTube_TT_PROXY", "").strip()
 FB_PROXY = os.environ.get("MMTube_FB_PROXY", "").strip()
+COOKIECLOUD_URL = os.environ.get("MMTube_COOKIECLOUD_URL", "").strip()
+COOKIECLOUD_UUID = os.environ.get("MMTube_COOKIECLOUD_UUID", "").strip()
+COOKIECLOUD_PASSWORD = os.environ.get("MMTube_COOKIECLOUD_PASSWORD", "").strip()
+COBALT_API_URL = os.environ.get("MMTube_COBALT_API_URL", "").strip().rstrip("/")
+COBALT_API_KEY = os.environ.get("MMTube_COBALT_API_KEY", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+_ACTIVE_YT_PROXY_CACHE: str | None = None
 NO_WATERMARK = os.environ.get("MMTube_NO_WATERMARK", "1") != "0"
 WATERMARK_POLICY = os.environ.get("MMTube_WATERMARK_POLICY", "strict").lower()
 TIKTOK_PROFILE = int(os.environ.get("MMTube_TIKTOK_PROFILE", "0") or 0)
@@ -76,7 +86,101 @@ def normalize_url(raw: str | None) -> str | None:
     return candidate if detect_platform(candidate) is not None else None
 
 
-def _decode_cookies_env(env_file: str, env_b64: str, tmp_name: str) -> str | None:
+def _record_yt_cookie_hash(ck_path: Path) -> None:
+    """Record initial YouTube cookies SHA-256 so #3 cookie_writeback.py detects yt-dlp refreshes."""
+    try:
+        h = hashlib.sha256(ck_path.read_bytes()).hexdigest()
+        (Path(tempfile.gettempdir()) / "mmtube_cookies.sha256").write_text(h, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _json_cookies_to_netscape(items: list[dict]) -> str:
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        domain = str(c.get("domain") or "").strip()
+        name = str(c.get("name") or "").strip()
+        value = str(c.get("value") or "")
+        if not domain or not name:
+            continue
+        if "youtube" not in domain.lower() and "google" not in domain.lower():
+            continue
+        inc_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        path = str(c.get("path") or "/")
+        secure = "TRUE" if c.get("secure") else "FALSE"
+        exp = int(float(c.get("expirationDate") or c.get("expires") or 0))
+        lines.append(f"{domain}\t{inc_sub}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
+    return "\n".join(lines) + "\n"
+
+
+def _fetch_cookiecloud_yt_cookies(tmp: Path) -> str | None:
+    """#8 Live Cookie Sync: fetch fresh YouTube cookies from CookieCloud or Cloudflare Worker KV."""
+    if not COOKIECLOUD_URL:
+        return None
+    try:
+        url = COOKIECLOUD_URL.rstrip("/")
+        headers = {"User-Agent": "MMTube-Bot/2026"}
+        if WEBHOOK_SECRET:
+            headers["X-Webhook-Secret"] = WEBHOOK_SECRET
+        if COOKIECLOUD_UUID and "/get/" not in url:
+            url = f"{url}/get/{COOKIECLOUD_UUID}"
+        resp = requests.get(url, headers=headers, timeout=8)
+        resp.raise_for_status()
+        body = resp.text.strip()
+        if not body:
+            return None
+        # Case A: Plain Netscape cookies.txt or Base64 cookies from Worker KV /cookies
+        if "\t" in body or body.startswith("#"):
+            tmp.write_text(body + "\n", encoding="utf-8")
+            tmp.chmod(0o600)
+            _record_yt_cookie_hash(tmp)
+            logger.info("Loaded live YouTube cookies via #8 sync endpoint (Netscape)")
+            return str(tmp)
+        # Case B: JSON payload (CookieCloud unencrypted cookie_data or list of cookie dicts)
+        if body.startswith(("{", "[")):
+            data = resp.json()
+            cookies_list: list[dict] = []
+            if isinstance(data, list):
+                cookies_list = data
+            elif isinstance(data, dict):
+                if isinstance(data.get("cookies_b64"), str) and data["cookies_b64"].strip():
+                    tmp.write_bytes(base64.b64decode(data["cookies_b64"].strip()))
+                    tmp.chmod(0o600)
+                    _record_yt_cookie_hash(tmp)
+                    logger.info("Loaded live YouTube cookies via #8 sync endpoint (Base64 JSON)")
+                    return str(tmp)
+                cd = data.get("cookie_data")
+                if isinstance(cd, dict):
+                    for dom_list in cd.values():
+                        if isinstance(dom_list, list):
+                            cookies_list.extend(dom_list)
+                elif isinstance(data.get("cookies"), list):
+                    cookies_list = data["cookies"]
+            if cookies_list:
+                netscape = _json_cookies_to_netscape(cookies_list)
+                if netscape.count("\n") > 1:
+                    tmp.write_text(netscape, encoding="utf-8")
+                    tmp.chmod(0o600)
+                    _record_yt_cookie_hash(tmp)
+                    logger.info("Loaded live YouTube cookies via #8 CookieCloud JSON (%d entries)", len(cookies_list))
+                    return str(tmp)
+        else:
+            # Raw Base64 string from Worker KV
+            decoded = base64.b64decode(body)
+            if b"youtube" in decoded.lower() or b"google" in decoded.lower():
+                tmp.write_bytes(decoded)
+                tmp.chmod(0o600)
+                _record_yt_cookie_hash(tmp)
+                logger.info("Loaded live YouTube cookies via #8 sync endpoint (raw Base64)")
+                return str(tmp)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("#8 CookieCloud/Live sync skipped (falling back to Secret): %s", exc)
+    return None
+
+
+def _decode_cookies_env(env_file: str, env_b64: str, tmp_name: str, track_hash: bool = False) -> str | None:
     direct = os.environ.get(env_file, "").strip()
     if direct and os.path.isfile(direct):
         return direct
@@ -90,6 +194,8 @@ def _decode_cookies_env(env_file: str, env_b64: str, tmp_name: str) -> str | Non
         else:
             tmp.write_bytes(base64.b64decode(val))
         tmp.chmod(0o600)
+        if track_hash:
+            _record_yt_cookie_hash(tmp)
         return str(tmp)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to load %s: %s", env_b64, exc)
@@ -97,16 +203,52 @@ def _decode_cookies_env(env_file: str, env_b64: str, tmp_name: str) -> str | Non
 
 
 def prepare_cookies_file(platform: str | None = None) -> str | None:
-    """Load strictly platform-isolated cookies (never leaks YT cookies to FB or TikTok)."""
+    """Load strictly platform-isolated cookies (#8 live sync -> #1 Secret fallback)."""
     if platform == "FACEBOOK":
         return _decode_cookies_env("MMTube_FB_COOKIES_FILE", "MMTube_FB_COOKIES_B64", "mmtube_fb_cookies.txt")
     if platform == "TIKTOK":
         return _decode_cookies_env("MMTube_TT_COOKIES_FILE", "MMTube_TT_COOKIES_B64", "mmtube_tt_cookies.txt")
-    return _decode_cookies_env("MMTube_COOKIES_FILE", "MMTube_COOKIES_B64", "mmtube_cookies.txt")
+    tmp = Path(tempfile.gettempdir()) / "mmtube_cookies.txt"
+    synced = _fetch_cookiecloud_yt_cookies(tmp)
+    if synced:
+        return synced
+    return _decode_cookies_env("MMTube_COOKIES_FILE", "MMTube_COOKIES_B64", "mmtube_cookies.txt", track_hash=True)
+
+
+def _is_proxy_reachable(proxy_url: str, timeout: float = 1.5) -> bool:
+    try:
+        parsed = urlparse(proxy_url)
+        host = parsed.hostname
+        port = parsed.port or (1080 if "socks" in (parsed.scheme or "") else 8080)
+        if not host:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _get_active_yt_proxy() -> str:
+    """#4 Resolve active YouTube proxy (custom MMTube_YT_PROXY or live WARP SOCKS5 sidecar)."""
+    global _ACTIVE_YT_PROXY_CACHE
+    if _ACTIVE_YT_PROXY_CACHE is not None:
+        return _ACTIVE_YT_PROXY_CACHE
+    if YT_PROXY:
+        _ACTIVE_YT_PROXY_CACHE = YT_PROXY
+        return _ACTIVE_YT_PROXY_CACHE
+    if WARP_PROXY and _is_proxy_reachable(WARP_PROXY):
+        logger.info("#4 Cloudflare WARP SOCKS5 proxy is LIVE: %s", WARP_PROXY)
+        _ACTIVE_YT_PROXY_CACHE = WARP_PROXY
+        return _ACTIVE_YT_PROXY_CACHE
+    if WARP_PROXY:
+        logger.warning("#4 WARP proxy %s unreachable; falling back to direct connection", WARP_PROXY)
+    _ACTIVE_YT_PROXY_CACHE = ""
+    return ""
 
 
 def _proxy_options(url: str) -> list[str]:
-    px = {"YOUTUBE": YT_PROXY, "TIKTOK": TT_PROXY, "FACEBOOK": FB_PROXY}.get(detect_platform(url) or "", "")
+    platform = detect_platform(url) or ""
+    px = _get_active_yt_proxy() if platform == "YOUTUBE" else {"TIKTOK": TT_PROXY, "FACEBOOK": FB_PROXY}.get(platform, "")
     return ["--proxy", px] if px else []
 
 
@@ -130,7 +272,8 @@ def _extractor_args(
             # 2026.12: default + tv_samsung + ios_producer + web_safari + web_music + web_creator + mweb
             clients = "default,tv_samsung,ios_producer,web_safari,web_music,web_creator,mweb,-tv_downgraded"
         else:
-            clients = "default,tv_samsung,ios_producer,web_safari,mweb"
+            # 2026.12.12 (#17): tv_simply + android_vr + tv_samsung cookie-less clients
+            clients = "default,tv_samsung,tv_simply,android_vr,ios_producer,web_safari,mweb"
         return ejs_args + ["--extractor-args", f"youtube:player_client={clients};formats=duplicate{pot_flag}"] + pot_args
     if platform == "FACEBOOK":
         base = ["--add-header", "Accept-Language:en-US,en;q=0.9"]
@@ -158,8 +301,6 @@ def _dynamic_sort_spec() -> str:
     vc_order = vcodec_map.get(PREFER_CODEC, vcodec_map["max"])
     hdr_key = "hdr" if HDR_SUPPORTED else "+hdr"
     return f"res,fps,{hdr_key},vcodec:{vc_order},acodec:opus:ec-3:ac-3:aac"
-
-
 def _is_watermarked(fmt: dict) -> bool:
     note = (fmt.get("format_note") or "").lower()
     fid = (fmt.get("format_id") or "").lower()
@@ -307,6 +448,7 @@ def _video_sort_key(fmt: dict, duration: int, platform: str) -> tuple:
         return (not_wm, short_side, pixels, hdr_val, ten_bit, fps_tier, premium_tag, hd_tag, perceptual_br, codec_rank, round(br, 2))
     return (not_wm, short_side, pixels, hdr_val, ten_bit, fps_tier, premium_tag, hd_tag, codec_rank, perceptual_br, round(br, 2))
 
+
 @dataclass
 class FormatChoice:
     format_spec: str
@@ -408,6 +550,7 @@ class ProbeInfo:
     used_remote_ejs: bool = False
     used_impersonate: bool = False
     info_json_path: str | None = None
+    used_cobalt_fallback: bool = False
 
 
 def _run_single_probe(
@@ -446,8 +589,6 @@ def _rank_probe_choice(choice: FormatChoice | None) -> tuple:
     if choice is None:
         return (0, 0, 0, 0, 0)
     return (0 if choice.watermark_only else 1, choice.height, 1 if choice.is_hdr else 0, choice.fps, choice.video_bitrate_kbps)
-
-
 def probe_media(url: str, cookies_path: str | None = None, cache_dir: Path | None = None) -> ProbeInfo:
     platform = detect_platform(url) or "YOUTUBE"
     errors: list[str] = []
@@ -477,15 +618,18 @@ def probe_media(url: str, cookies_path: str | None = None, cache_dir: Path | Non
             if err:
                 errors.append(err)
     else:
+        active_yt_px = bool(_get_active_yt_proxy())
         yt_attempts: list[tuple[str, int, str | None, bool, int, bool, bool]] = []
+        # #4 + #1 Single-account protection: try WARP cookie-less FIRST so the single account isn't worn out
+        if active_yt_px:
+            yt_attempts.append(("yt-warp-nocookie", 0, None, True, 40, False, False))
+        if cookies_path and active_yt_px:
+            yt_attempts.append(("yt-cookies-warp", 0, cookies_path, True, 55, False, False))
         if cookies_path:
-            yt_attempts.append(("yt-cookies", 0, cookies_path, bool(YT_PROXY), 55, False, False))
-            yt_attempts.append(("yt-cookies-ejs", 0, cookies_path, bool(YT_PROXY), 60, True, False))
-        if YT_PROXY and not cookies_path:
-            yt_attempts.append(("yt-proxy", 0, None, True, 45, False, False))
-        if not cookies_path:
-            yt_attempts.append(("yt-direct", 0, None, False, 45, False, False))
-            yt_attempts.append(("yt-direct-ejs", 0, None, False, 55, True, False))
+            yt_attempts.append(("yt-cookies-direct", 0, cookies_path, False, 55, False, False))
+            yt_attempts.append(("yt-cookies-ejs", 0, cookies_path, active_yt_px, 60, True, False))
+        yt_attempts.append(("yt-direct-nocookie", 0, None, False, 45, False, False))
+        yt_attempts.append(("yt-direct-ejs", 0, None, False, 55, True, False))
         for t in yt_attempts:
             _, info, raw_line, choice, u_ck, u_px, prof, u_ejs, u_imp, err = _run_single_probe(url, platform, *t)
             if info is not None:
@@ -495,6 +639,19 @@ def probe_media(url: str, cookies_path: str | None = None, cache_dir: Path | Non
                 errors.append(err)
 
     if best_result is None:
+        # #12 + #17 Last-resort Cobalt API fallback with free oEmbed metadata
+        if platform == "YOUTUBE" and COBALT_API_URL:
+            oembed = _fetch_youtube_oembed(url)
+            logger.warning("All yt-dlp probes failed; activating #12 Cobalt API fallback")
+            return ProbeInfo(
+                url=url,
+                title=oembed[0],
+                uploader=oembed[1],
+                duration=0,
+                platform=platform,
+                choice=None,
+                used_cobalt_fallback=True,
+            )
         real_errs = [e for e in errors if "timed out" not in e]
         summary = real_errs[0] if real_errs else (errors[0] if errors else "unknown error")
         raise RuntimeError(f"Metadata error: {summary}")
@@ -676,6 +833,7 @@ def _try_tikwm_audio_upgrade(url: str, out_dir: Path, ytdlp_audio: Path) -> Path
     cand.unlink(missing_ok=True)
     return ytdlp_audio
 
+
 def _run_ytdlp_download(
     cmd: list[str], out_dir: Path, stem: str = "mmtube_media",
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
@@ -731,8 +889,6 @@ def _need_mkv_container(choice: FormatChoice | None) -> bool:
         (choice.is_hdr and vc_low.startswith(("vp9", "vp09", "av01")))
         or any(k in ac_low for k in ("vorbis", "flac", "ec-3", "eac3", "ac-3"))
     )
-
-
 def _build_download_cmd(
     probe: ProbeInfo, mode: str, out_template: str, cookies_path: str | None,
     use_info_json: bool = True, override_fmt: str | None = None,
@@ -894,6 +1050,62 @@ def _fix_tiktok_silent_video(probe: ProbeInfo, video_path: Path, out_dir: Path, 
     return video_path
 
 
+def _fetch_youtube_oembed(url: str) -> tuple[str, str]:
+    """#17 Fetch YouTube title & channel via free, unlimited oEmbed API (zero yt-dlp/cookie load)."""
+    try:
+        resp = requests.get(
+            f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=8,
+        )
+        if resp.ok:
+            data = resp.json() or {}
+            title = str(data.get("title") or "YouTube Media")[:120]
+            author = str(data.get("author_name") or "")[:60]
+            return title, author
+    except Exception:  # noqa: BLE001
+        pass
+    return "YouTube Media", ""
+
+
+def _download_youtube_cobalt_fallback(url: str, mode: str, out_dir: Path) -> Path | None:
+    """#12 Last-resort Cobalt v10+ API download when all yt-dlp (WARP + Cookies) attempts fail."""
+    if not COBALT_API_URL:
+        return None
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "MMTube-Bot/2026",
+    }
+    if COBALT_API_KEY:
+        headers["Authorization"] = f"Api-Key {COBALT_API_KEY}"
+    payload = {
+        "url": url,
+        "videoQuality": "max",
+        "downloadMode": "audio" if mode == "audio" else "auto",
+        "audioFormat": "best",
+    }
+    try:
+        resp = requests.post(COBALT_API_URL, headers=headers, json=payload, timeout=25)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        dl_url = data.get("url")
+        if not dl_url and isinstance(data.get("picker"), list) and data["picker"]:
+            dl_url = data["picker"][0].get("url")
+        if not dl_url:
+            logger.warning("#12 Cobalt API returned no download URL: %s", str(data)[:180])
+            return None
+        ext = "m4a" if mode == "audio" else "mp4"
+        dest = out_dir / f"mmtube_cobalt.{ext}"
+        got = _download_http_fast(dl_url, dest)
+        if got is not None:
+            logger.info("#12 Cobalt fallback download succeeded: %s", got.name)
+            return got
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("#12 Cobalt fallback failed: %s", exc)
+    return None
+
+
 def download_media(
     probe: ProbeInfo,
     mode: str,
@@ -901,11 +1113,18 @@ def download_media(
     cookies_path: str | None = None,
     on_progress: Callable[[float, int, int, float, int], None] | None = None,
 ) -> Path:
-    """Download 100% max-quality media with Parallel V+A, aria2c->native fallback, & TikTok HD/Audio upgrades."""
+    """Download 100% max-quality media with Parallel V+A, aria2c->native, & #12 Cobalt fallback."""
     out_dir.mkdir(parents=True, exist_ok=True)
     out_tpl = str(out_dir / "mmtube_media.%(ext)s")
     result: Path | None = None
     last_err: Exception | None = None
+
+    # #12 Direct Cobalt fallback when probe already fell back to oEmbed + Cobalt
+    if probe.used_cobalt_fallback:
+        cobalt_file = _download_youtube_cobalt_fallback(probe.url, mode, out_dir)
+        if cobalt_file is not None:
+            return cobalt_file
+        raise RuntimeError("Download failed: #12 Cobalt fallback returned no file")
 
     # 1) Fast path: simultaneous Video + Audio download + lossless ffmpeg mux
     if (
@@ -942,6 +1161,9 @@ def download_media(
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 logger.warning("yt-dlp attempt (cache=%s, aria2=%s) failed: %s", use_cache, use_a2, exc)
+
+    if result is None and probe.platform == "YOUTUBE" and COBALT_API_URL:
+        result = _download_youtube_cobalt_fallback(probe.url, mode, out_dir)
 
     if result is None:
         raise RuntimeError(f"Download failed: {last_err}")
