@@ -46,11 +46,15 @@ jobs:
         image: brainicism/bgutil-ytdlp-pot-provider
         ports:
           - 4416:4416
+      warp:
+        image: ghcr.io/kingcc/warproxy:latest
+        ports:
+          - 1080:1080
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Absolute 100% Real Maximum download & wzgram 2 GB upload
+      - name: Run 6-Layer Anti-Bot Download & wzgram 2 GB Upload
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -60,7 +64,13 @@ jobs:
           MMTube_COOKIES_B64: ${{ secrets.MMTube_COOKIES_B64 }}
           MMTube_FB_COOKIES_B64: ${{ secrets.MMTube_FB_COOKIES_B64 }}
           MMTube_TT_COOKIES_B64: ${{ secrets.MMTube_TT_COOKIES_B64 }}
+          MMTube_COOKIECLOUD_URL: ${{ secrets.MMTube_COOKIECLOUD_URL }}
+          MMTube_COOKIECLOUD_UUID: ${{ secrets.MMTube_COOKIECLOUD_UUID }}
+          MMTube_COOKIECLOUD_PASSWORD: ${{ secrets.MMTube_COOKIECLOUD_PASSWORD }}
+          MMTube_COBALT_API_URL: ${{ secrets.MMTube_COBALT_API_URL }}
+          MMTube_COBALT_API_KEY: ${{ secrets.MMTube_COBALT_API_KEY }}
           MMTube_YT_PROXY: ${{ secrets.MMTube_YT_PROXY }}
+          MMTube_WARP_PROXY: "socks5h://warp:1080"
           MMTube_FB_PROXY: ${{ secrets.MMTube_FB_PROXY }}
           MMTube_TT_PROXY: ${{ secrets.MMTube_TT_PROXY }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
@@ -82,3 +92,10 @@ jobs:
           MMTube_PARALLEL_STREAMS: "1"
           MMTube_POT_BASE_URL: "http://bgutil:4416"
         run: python bot/worker_job.py
+
+      - name: Auto Write-Back Refreshed YouTube Cookies (#3)
+        if: always()
+        env:
+          MMTube_COOKIE_SYNC_PAT: ${{ secrets.MMTube_COOKIE_SYNC_PAT }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python bot/cookie_writeback.py
