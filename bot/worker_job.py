@@ -229,7 +229,6 @@ def run_speedtest(status: _StatusUpdater) -> None:
         important=True,
     )
 
-
 def parse_cookies_expiry(cookies_path: str | None) -> str:
     """Feature #83: Parse Netscape cookies.txt expiry dates without exposing secrets."""
     if not cookies_path or not os.path.isfile(cookies_path):
@@ -353,6 +352,8 @@ def parse_fb_cookies_expiry(cookies_path: str | None) -> str:
         f"• အနောက်ဆုံးကုန်မည့်ရက် ({latest_name}): {max_date}\n"
         f"• စုစုပေါင်း FB Cookies: {total_fb} ခု"
     )
+
+
 def save_to_cache(bot_token: str, url: str, mode: str, file_id: str | None, caption: str) -> None:
     """Save Telegram file_id to Cloudflare Worker KV cache (0.5s instant resend for next users)."""
     secret = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -532,7 +533,6 @@ def _split_lossless_parts(path: Path, max_bytes: int, duration: int) -> list[Pat
         return valid
     return [path]
 
-
 def main() -> int:
     bot_token = os.environ.get("BOT_TOKEN", "").strip()
     api_id_raw = os.environ.get("TELEGRAM_API_ID", "").strip()
@@ -690,7 +690,25 @@ def main() -> int:
                         f"⏱ ခန့်မှန်းကျန်ချိန်: {_fmt_eta(eta)}"
                     )
 
-                if has_mtproto:
+                has_wz_sess = bool(os.environ.get("WZGRAM_SESSION_STRING", "").strip())
+                use_instant_bot_api = (p_size <= 15 * 1024 * 1024) and not has_wz_sess
+                part_fid = None
+                if use_instant_bot_api or not has_mtproto:
+                    try:
+                        part_fid = upload_via_bot_api(
+                            bot_token=bot_token,
+                            chat_id=chat_id,
+                            path=part_path,
+                            mode=mode,
+                            title=info.title,
+                            uploader=info.uploader,
+                            caption=caption,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if not has_mtproto:
+                            raise
+                        logger.warning("Instant Bot API upload failed (%s); falling back to MTProto", exc)
+                if part_fid is None and has_mtproto:
                     part_fid = asyncio.run(
                         upload_via_mtproto(
                             bot_token=bot_token,
@@ -705,16 +723,6 @@ def main() -> int:
                             caption=caption,
                             on_progress=on_up_progress,
                         )
-                    )
-                else:
-                    part_fid = upload_via_bot_api(
-                        bot_token=bot_token,
-                        chat_id=chat_id,
-                        path=part_path,
-                        mode=mode,
-                        title=info.title,
-                        uploader=info.uploader,
-                        caption=caption,
                     )
                 if total_parts_n == 1:
                     file_id = part_fid
